@@ -1,0 +1,1 @@
+# squadjs-map-vote-next-plugin
