@@ -16,6 +16,10 @@ const LOCK_FOR = 10 * 60e3; // vote lock falls off by itself if NEW_GAME is miss
 const RETRY_EVERY = 60e3;
 const RELOAD = 'AdminReloadServerConfig';
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
+const LOCKED_TEXT =
+  '⏳ Vote läuft gerade: `/nextvote set` ist bis zum Start der nächsten Runde gesperrt. `/nextvote reset` geht weiterhin.';
+const FIXED_WARNING =
+  '⚠️ Ein Admin hat den nächsten Layer fest gesetzt (AdminSetNextLayer). Der Vote findet dann womöglich nicht statt.';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const listText = (entries) => entries.map((e) => `\`${e}\``).join(', ');
@@ -180,9 +184,11 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.retryTimer = null;
     this.failing = false;
     this.lastSync = null;
+    this.layersTriedAt = 0;
 
     this.onRoundEnded = this.onRoundEnded.bind(this);
     this.onNewGame = this.onNewGame.bind(this);
+    this.onInteraction = this.onInteraction.bind(this);
   }
 
   async prepareToMount() {
@@ -192,18 +198,226 @@ export default class MapVoteNext extends DiscordBasePlugin {
     } catch (err) {
       this.verbose(1, `Database sync failed: ${err.message}`);
     }
+    await this.loadLayers();
+    const client = this.options.discordClient;
+    const register = () =>
+      this.registerCommand().catch((err) => this.verbose(1, `Registering /nextvote failed: ${err.message}`));
+    if (client.isReady()) await register();
+    else client.once(Events.ClientReady, register);
   }
 
   async mount() {
     this.server.on('ROUND_ENDED', this.onRoundEnded);
     this.server.on('NEW_GAME', this.onNewGame);
+    this.options.discordClient.on(Events.InteractionCreate, this.onInteraction);
     await this.enqueue(() => this.recover()).catch((err) => this.verbose(1, `Recovery failed: ${err.message}`));
   }
 
   async unmount() {
     this.server.removeListener('ROUND_ENDED', this.onRoundEnded);
     this.server.removeListener('NEW_GAME', this.onNewGame);
+    this.options.discordClient.removeListener(Events.InteractionCreate, this.onInteraction);
     this.stopRetry();
+  }
+
+  // ---- layer source (spec 6.2) ----
+
+  async loadLayers() {
+    this.layersTriedAt = Date.now();
+    const sources = [];
+    for (const url of this.options.layerSources) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(15e3) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const maps = json?.Maps ?? json;
+        if (!Array.isArray(maps)) throw new Error('no Maps array');
+        sources.push(maps);
+      } catch (err) {
+        this.verbose(1, `Layer source ${url} failed: ${err.message}`);
+      }
+    }
+    this.layers = buildLayerIndex(sources);
+    this.verbose(1, `${this.layers.size} layers loaded.`);
+  }
+
+  async ensureLayers() {
+    if (this.layers.size === 0 && Date.now() - this.layersTriedAt > 60e3) await this.loadLayers();
+  }
+
+  // ---- Discord (spec 6.3) ----
+
+  async registerCommand() {
+    if (!this.channel) throw new Error(`channel ${this.options.channelID} not found`);
+    const count = Math.min(Math.max(Number(this.options.layerCount) || 6, 1), 25);
+    const layerOptions = Array.from({ length: count }, (_, i) => ({
+      type: 3, // STRING
+      name: `layer${i + 1}`,
+      description: `Layer ${i + 1}: Layer oder Layer|FraktionTeam1|FraktionTeam2`,
+      required: true,
+      autocomplete: true
+    }));
+    await this.options.discordClient.application.commands.create(
+      {
+        name: 'nextvote',
+        description: 'Layer für den nächsten Map-Vote',
+        options: [
+          { type: 1, name: 'set', description: 'Layer für den nächsten Vote setzen', options: layerOptions },
+          { type: 1, name: 'status', description: 'Aktuellen Stand anzeigen' },
+          { type: 1, name: 'reset', description: 'Admin-Liste verwerfen, Standardliste zurück' }
+        ]
+      },
+      this.channel.guildId
+    );
+  }
+
+  isAdmin(member) {
+    const roles = member?.roles;
+    const ids = Array.isArray(roles) ? roles : [...(roles?.cache?.keys() ?? [])];
+    return ids.some((id) => this.options.adminRoleIDs.includes(id));
+  }
+
+  async onInteraction(interaction) {
+    try {
+      // Several SquadJS instances may share one bot: the channel decides who answers.
+      if (interaction.commandName !== 'nextvote' || interaction.channelId !== this.options.channelID) return;
+      if (interaction.isAutocomplete()) {
+        this.ensureLayers().catch(() => {}); // never wait: Discord gives 3 s
+        const choices = this.isAdmin(interaction.member) ? suggest(interaction.options.getFocused(), this.layers) : [];
+        await interaction.respond(choices);
+        return;
+      }
+      if (!interaction.isChatInputCommand()) return;
+      if (!this.isAdmin(interaction.member)) {
+        await interaction.reply({ content: '⛔ Keine Berechtigung für /nextvote.', ephemeral: true });
+        return;
+      }
+      const sub = interaction.options.getSubcommand();
+      if (sub === 'set') await this.cmdSet(interaction);
+      else if (sub === 'status') await this.cmdStatus(interaction);
+      else if (sub === 'reset') await this.cmdReset(interaction);
+    } catch (err) {
+      this.verbose(1, `/nextvote failed: ${err.message}`);
+    }
+  }
+
+  async cmdSet(interaction) {
+    if (this.locked()) {
+      await interaction.reply({ content: LOCKED_TEXT, ephemeral: true });
+      return;
+    }
+    await interaction.deferReply({ ephemeral: true });
+    await this.ensureLayers();
+    if (this.layers.size === 0) {
+      await interaction.editReply('⚠️ Layer-Quelle nicht erreichbar, nichts gesetzt. Bitte in einer Minute erneut versuchen.');
+      return;
+    }
+    const raw = [];
+    for (let i = 1; i <= 25; i++) {
+      const value = interaction.options.getString(`layer${i}`);
+      if (value) raw.push(value);
+    }
+    const { entries, errors } = validateEntries(raw, this.layers);
+    if (errors.length || !entries.length) {
+      await interaction.editReply(`❌ Nichts gesetzt:\n${errors.map((e) => `• ${e}`).join('\n') || '• keine Layer angegeben'}`);
+      return;
+    }
+    await interaction.editReply(await this.enqueue(() => this.applySet(entries, interaction)));
+  }
+
+  // Runs in the queue. Returns the private answer; success also goes to the channel.
+  async applySet(entries, interaction) {
+    if (this.locked()) return LOCKED_TEXT;
+    if (!this.state.list || this.state.list.done) {
+      // take the server's current list as backup right before we overwrite it (spec 5.2)
+      const current = await this.readFile().catch(() => null);
+      if (current && !isMarked(current)) this.takeBackup(current);
+    }
+    if (!this.state.backup) {
+      return '❌ Keine Sicherung der LayerVoting.cfg vorhanden (Datei fehlt oder stammt vom Plugin). Erst muss eine normale LayerVoting.cfg auf dem Server liegen.';
+    }
+    try {
+      await this.server.updateServerInformation(); // fresh matchStartTime for the round fingerprint
+    } catch {}
+    const setterName = interaction.member?.displayName ?? interaction.user.username;
+    const previous = this.state.list;
+    this.state.list = {
+      entries,
+      setterId: interaction.user.id,
+      setterName,
+      setAt: Date.now(),
+      matchStart: this.server.matchStartTime?.getTime() ?? null,
+      applied: false,
+      roundEndedAt: null
+    };
+    try {
+      await this.save(); // DB first, then file (spec 5.9)
+    } catch (err) {
+      this.state.list = previous;
+      return `❌ Speichern fehlgeschlagen (${err.message}), nichts gesetzt.`;
+    }
+    const ok = await this.runSync();
+    const lines = [
+      `🗳️ **Nächster Vote**, gesetzt von ${setterName}:`,
+      ...entries.map((e, i) => `${i + 1}. \`${e}\``),
+      ok ? '✅ Auf dem Server aktiv.' : '⚠️ Noch nicht auf dem Server, neuer Versuch alle 60 s.'
+    ];
+    if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
+    await this.notify(lines.join('\n'));
+    return 'Gesetzt.';
+  }
+
+  async cmdStatus(interaction) {
+    const { list, backup } = this.state;
+    const ts = (ms, style = 'R') => `<t:${Math.floor(ms / 1000)}:${style}>`;
+    const lines = [this.locked() ? `**Phase:** Vote läuft (Sperre bis ${ts(this.lockedUntil, 't')})` : '**Phase:** Runde läuft'];
+    if (!list) {
+      lines.push('**Admin-Liste:** keine, der Vote nutzt die Standardliste.');
+    } else {
+      const phase = list.done
+        ? 'wird zurückgesetzt'
+        : list.roundEndedAt
+        ? list.applied
+          ? 'verbraucht'
+          : 'verpasst'
+        : list.applied
+        ? 'aktiv, auf dem Server'
+        : 'aktiv, noch nicht auf dem Server';
+      lines.push(`**Admin-Liste** (${phase}) von ${list.setterName}, ${ts(list.setAt)}:`);
+      lines.push(...list.entries.map((e, i) => `${i + 1}. \`${e}\``));
+    }
+    lines.push(backup ? `**Sicherung:** vorhanden, Stand ${ts(backup.at)}` : '**Sicherung:** keine Sicherung vorhanden');
+    if (this.lastSync) {
+      lines.push(`**Letzter Abgleich:** ${this.lastSync.ok ? 'ok' : `fehlgeschlagen (${this.lastSync.error})`}, ${ts(this.lastSync.at)}`);
+    }
+    if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
+    await interaction.reply({ content: lines.join('\n') });
+  }
+
+  async cmdReset(interaction) {
+    await interaction.deferReply({ ephemeral: true });
+    const error = await this.enqueue(async () => {
+      const list = this.state.list;
+      if (list) {
+        list.done = true;
+        await this.saveSafe();
+        return (await this.runSync()) ? null : this.lastSync.error;
+      }
+      try {
+        await this.restoreFile(); // no list: still put back a stray plugin file
+        await this.saveSafe();
+        return null;
+      } catch (err) {
+        return err.message;
+      }
+    });
+    if (error) {
+      await interaction.editReply(`⚠️ Zurücksetzen fehlgeschlagen: ${error}`);
+      return;
+    }
+    await interaction.editReply('Zurückgesetzt.');
+    const name = interaction.member?.displayName ?? interaction.user.username;
+    await this.notify(`↩️ ${name} hat die Admin-Liste zurückgesetzt. Die Standardliste ist aktiv.`);
   }
 
   // ---- queue, database, messages ----

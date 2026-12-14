@@ -262,3 +262,146 @@ test('SQLITE_BUSY is retried', async (t) => {
   t.after(() => env.plugin.unmount());
   assert.ok(env.rows.has(1));
 });
+
+// ---- Discord ----
+
+function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', focused, throws = false } = {}) {
+  const log = [];
+  const rec = (type) => async (payload) => {
+    if (throws) throw new Error('Unknown interaction');
+    log.push({ type, payload });
+  };
+  return {
+    log,
+    commandName: 'nextvote',
+    channelId,
+    user: { id: 'u1', username: 'admin' },
+    member: { displayName: 'Admin', roles: { cache: new Map(roles.map((r) => [r, {}])) } },
+    isChatInputCommand: () => focused === undefined,
+    isAutocomplete: () => focused !== undefined,
+    options: { getSubcommand: () => sub, getString: (n) => values[n] ?? null, getFocused: () => focused },
+    reply: rec('reply'),
+    deferReply: rec('defer'),
+    editReply: rec('edit'),
+    respond: rec('respond')
+  };
+}
+const text = (i) => i.log.map((e) => (typeof e.payload === 'string' ? e.payload : e.payload?.content ?? '')).join('\n');
+
+test('registers /nextvote with layerCount fields', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  const [{ data, guildId }] = env.client.created;
+  assert.equal(guildId, 'guild');
+  assert.equal(data.name, 'nextvote');
+  const set = data.options.find((o) => o.name === 'set');
+  assert.equal(set.options.length, 2);
+  assert.ok(set.options.every((o) => o.required && o.autocomplete));
+});
+
+test('registers after ready', async (t) => {
+  const env = await makeEnv({ ready: false });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.client.created.length, 0);
+  env.client.emit('ready');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(env.client.created.length, 1);
+});
+
+test('set happy path', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  const i = interaction('set', { layer1: 'gorodok_raas_v1', layer2: 'AlBasrah_AAS_v1|usa|mea' });
+  await env.plugin.onInteraction(i);
+  assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\nAlBasrah_AAS_v1|USA|MEA\r\n`);
+  assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
+  assert.equal(env.row().list.setterId, 'u1');
+  assert.equal(env.row().list.applied, true);
+  assert.equal(env.row().list.matchStart, T0);
+  assert.deepEqual(i.log[0], { type: 'defer', payload: { ephemeral: true } });
+  assert.ok(env.channel.sent.at(-1).includes('AlBasrah_AAS_v1|USA|MEA'));
+});
+
+test('set rejections', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  const run = async (values, opts) => {
+    const i = interaction('set', values, opts);
+    await env.plugin.onInteraction(i);
+    return i;
+  };
+  const ok = { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' };
+  assert.equal((await run(ok, { channelId: 'other' })).log.length, 0);
+  assert.match(text(await run(ok, { roles: [] })), /Berechtigung/);
+  assert.match(text(await run({ layer1: 'Nope_v1', layer2: 'AlBasrah_AAS_v1' })), /Nope_v1/);
+  env.db.failNext = 1;
+  env.db.failMsg = 'disk full';
+  assert.match(text(await run(ok)), /Speichern/);
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.plugin.state.list, null);
+  await env.plugin.onRoundEnded();
+  assert.match(text(await run(ok)), /Vote läuft/);
+  assert.equal(env.file(), ORIGINAL);
+});
+
+test('set without backup on a marked file is refused', async (t) => {
+  const env = await makeEnv({ file: renderList(['Gorodok_RAAS_v1'], null).toString() });
+  t.after(() => env.plugin.unmount());
+  const i = interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
+  await env.plugin.onInteraction(i);
+  assert.match(text(i), /Sicherung/);
+  assert.equal(env.rcon.calls.length, 0);
+});
+
+test('set warns when the next layer is fixed', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  env.server.nextLayerToBeVoted = false;
+  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }));
+  assert.match(env.channel.sent.at(-1), /fest gesetzt/);
+});
+
+test('status and reset during the lock', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }));
+  const s = interaction('status');
+  await env.plugin.onInteraction(s);
+  assert.equal(s.log[0].type, 'reply');
+  assert.ok(!s.log[0].payload.ephemeral);
+  assert.match(text(s), /Gorodok_RAAS_v1/);
+  assert.match(text(s), /Sicherung/);
+  await env.plugin.onRoundEnded();
+  await env.plugin.onInteraction(interaction('reset'));
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.row().list, null);
+});
+
+test('autocomplete', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  const i = interaction(null, {}, { focused: 'goro' });
+  await env.plugin.onInteraction(i);
+  assert.deepEqual(i.log, [{ type: 'respond', payload: [{ name: 'Gorodok_RAAS_v1', value: 'Gorodok_RAAS_v1' }] }]);
+  const foreign = interaction(null, {}, { focused: 'goro', channelId: 'other' });
+  await env.plugin.onInteraction(foreign);
+  assert.equal(foreign.log.length, 0);
+});
+
+test('layer source offline', async (t) => {
+  const env = await makeEnv({ fetchFails: true });
+  t.after(() => env.plugin.unmount());
+  const a = interaction(null, {}, { focused: 'goro' });
+  await env.plugin.onInteraction(a);
+  assert.deepEqual(a.log, [{ type: 'respond', payload: [] }]);
+  const i = interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
+  await env.plugin.onInteraction(i);
+  assert.match(text(i), /Layer-Quelle/);
+});
+
+test('handler errors never escape', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }, { throws: true }));
+  await env.plugin.onInteraction(interaction('status', {}, { throws: true }));
+});
