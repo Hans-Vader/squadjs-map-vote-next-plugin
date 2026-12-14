@@ -2,6 +2,7 @@
 // Run: node --test test/map-vote-next.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -107,4 +108,157 @@ test('plugin contract', () => {
     'layerSources',
     'layerVotingPath'
   ]);
+});
+
+// ---- fakes for server, RCON, DB, Discord ----
+
+const T0 = Date.now() - 20 * 60e3;
+const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
+
+async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, layerCount = 2, filePath, rconFails = 0, dbFailNext = 0 } = {}) {
+  filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
+  if (file !== null) fs.writeFileSync(filePath, file); // file: null → keine Datei anlegen
+  globalThis.fetch = async () => {
+    if (fetchFails) throw new Error('offline');
+    return { ok: true, json: async () => LAYERS };
+  };
+  const rcon = {
+    calls: [],
+    failNext: rconFails,
+    async execute(c) {
+      this.calls.push(c);
+      if (this.failNext-- > 0) throw new Error('rcon down');
+    }
+  };
+  const server = Object.assign(new EventEmitter(), {
+    options: { id: 1, logReaderMode: 'tail' },
+    matchStartTime: new Date(T0),
+    nextLayerToBeVoted: true,
+    rcon,
+    updateServerInformation: async () => {}
+  });
+  const rows = new Map(state ? [[1, JSON.stringify(state)]] : []);
+  const db = {
+    failNext: dbFailNext,
+    failMsg: 'SQLITE_BUSY: database is locked',
+    define: () => ({
+      sync: async () => {},
+      findByPk: async (id) => (rows.has(id) ? { data: rows.get(id) } : null),
+      upsert: async (v) => {
+        if (db.failNext-- > 0) throw new Error(db.failMsg);
+        rows.set(v.server, v.data);
+      }
+    })
+  };
+  const channel = { id: 'chan', guildId: 'guild', sent: [], send: async (m) => { channel.sent.push(typeof m === 'string' ? m : m.content); } };
+  const client = Object.assign(new EventEmitter(), {
+    created: [],
+    isReady: () => ready,
+    channels: { fetch: async () => channel },
+    application: { commands: { create: async (data, guildId) => { client.created.push({ data, guildId }); } } }
+  });
+  const plugin = new MapVoteNext(
+    server,
+    { discordClient: 'discord', database: 'sqlite', channelID: 'chan', adminRoleIDs: ['admin'], layerVotingPath: filePath, layerCount },
+    { discord: client, sqlite: db }
+  );
+  await plugin.prepareToMount();
+  await plugin.mount();
+  return { plugin, server, client, channel, rcon, db, rows, filePath, file: () => fs.readFileSync(filePath, 'utf8'), row: () => JSON.parse(rows.get(1)) };
+}
+const backupOf = (text) => ({ b64: Buffer.from(text).toString('base64'), at: Date.now() });
+const listOf = (over = {}) => ({ entries: ['AlBasrah_AAS_v1'], setterId: 'u1', setterName: 'Admin', setAt: Date.now(), matchStart: T0, applied: false, roundEndedAt: null, ...over });
+
+// ---- state, file sync, round change ----
+
+test('mount takes the backup from an unmarked file', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  assert.equal(Buffer.from(env.row().backup.b64, 'base64').toString(), ORIGINAL);
+  assert.equal(env.file(), ORIGINAL);
+  assert.deepEqual(env.rcon.calls, []);
+});
+
+test('full round: restore after restart, consume, restore at NEW_GAME, duplicates ignored', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), `${MARKER}\r\nAlBasrah_AAS_v1\r\n`);
+  assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
+  assert.equal(env.row().list.applied, true);
+  assert.ok(env.channel.sent.some((m) => m.includes('Nach Neustart wiederhergestellt')));
+  await env.plugin.onRoundEnded();
+  await env.plugin.onRoundEnded();
+  assert.equal(typeof env.row().list.roundEndedAt, 'number');
+  assert.equal(env.plugin.locked(), true);
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.row().list, null);
+  assert.equal(env.plugin.locked(), false);
+  assert.ok(env.channel.sent.at(-1).includes('Standardliste wieder aktiv'));
+  const n = env.channel.sent.length;
+  await env.plugin.onNewGame();
+  assert.equal(env.channel.sent.length, n);
+});
+
+test('restart across a round boundary discards the list', async (t) => {
+  const env = await makeEnv({
+    file: renderList(['AlBasrah_AAS_v1'], Buffer.from(ORIGINAL)).toString(),
+    state: { backup: backupOf(ORIGINAL), list: listOf({ matchStart: T0 - 3600e3, applied: true }) }
+  });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.row().list, null);
+  assert.ok(env.channel.sent.some((m) => m.includes('<@u1>') && m.includes('verworfen')));
+});
+
+test('NEW_GAME without ROUND_ENDED discards', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), ORIGINAL);
+  assert.ok(env.channel.sent.at(-1).includes('<@u1>') && env.channel.sent.at(-1).includes('verworfen'));
+});
+
+test('missed list: reload failed until round end', async (t) => {
+  const env = await makeEnv({ rconFails: 1, state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.row().list.applied, false);
+  assert.equal(env.channel.sent.filter((m) => m.includes('fehlgeschlagen')).length, 1);
+  assert.notEqual(env.plugin.retryTimer, null);
+  await env.plugin.onRoundEnded();
+  assert.equal(env.plugin.retryTimer, null);
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), ORIGINAL);
+  assert.ok(env.channel.sent.at(-1).includes('<@u1>') && env.channel.sent.at(-1).includes('nicht beim Server angekommen'));
+});
+
+test('consumed list after restart', async (t) => {
+  const newMatch = await makeEnv({
+    file: renderList(['AlBasrah_AAS_v1'], Buffer.from(ORIGINAL)).toString(),
+    state: { backup: backupOf(ORIGINAL), list: listOf({ applied: true, roundEndedAt: T0 - 60e3 }) }
+  });
+  t.after(() => newMatch.plugin.unmount());
+  assert.equal(newMatch.file(), ORIGINAL);
+  assert.equal(newMatch.row().list, null);
+  const voting = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf({ applied: true, roundEndedAt: Date.now() - 60e3 }) } });
+  t.after(() => voting.plugin.unmount());
+  assert.equal(voting.plugin.locked(), true);
+  assert.equal(voting.file(), ORIGINAL); // unangetastet
+});
+
+test('mount never throws', async () => {
+  const env = await makeEnv({
+    filePath: path.join(TMP, 'missing-dir', 'LayerVoting.cfg'),
+    file: null,
+    state: { backup: backupOf(ORIGINAL), list: listOf() }
+  });
+  assert.notEqual(env.plugin.retryTimer, null);
+  await env.plugin.unmount();
+  assert.equal(env.plugin.retryTimer, null);
+});
+
+test('SQLITE_BUSY is retried', async (t) => {
+  const env = await makeEnv({ dbFailNext: 2 });
+  t.after(() => env.plugin.unmount());
+  assert.ok(env.rows.has(1));
 });
