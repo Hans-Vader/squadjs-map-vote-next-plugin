@@ -18,6 +18,8 @@ const RELOAD = 'AdminReloadServerConfig';
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
   '⏳ Vote läuft gerade: `/nextvote set` ist bis zum Start der nächsten Runde gesperrt. `/nextvote reset` geht weiterhin.';
+const NOT_LOADED_TEXT =
+  '⚠️ Der Zustand konnte nicht aus der Datenbank geladen werden. `/nextvote set` und `reset` sind gesperrt, bis das klappt (neuer Versuch alle 60 s).';
 const FIXED_WARNING =
   '⚠️ Ein Admin hat den nächsten Layer fest gesetzt (AdminSetNextLayer). Der Vote findet dann womöglich nicht statt.';
 
@@ -30,10 +32,11 @@ export function buildLayerIndex(sources) {
   for (const layers of sources) {
     for (const layer of layers) {
       const rawName = layer?.rawName || layer?.Name;
-      if (!rawName || index.has(rawName.toLowerCase())) continue;
+      if (typeof rawName !== 'string' || index.has(rawName.toLowerCase())) continue;
       const teams = { 1: [], 2: [] };
-      for (const faction of layer.factions || []) {
-        for (const team of faction.availableOnTeams || []) {
+      for (const faction of Array.isArray(layer.factions) ? layer.factions : []) {
+        if (typeof faction?.factionId !== 'string' || !Array.isArray(faction.availableOnTeams)) continue;
+        for (const team of faction.availableOnTeams) {
           if (teams[team] && !teams[team].includes(faction.factionId)) teams[team].push(faction.factionId);
         }
       }
@@ -185,6 +188,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.failing = false;
     this.lastSync = null;
     this.layersTriedAt = 0;
+    this.lockTimer = null;
+    this.loaded = false; // state read from the DB; until then set/reset must not overwrite it
+    this.loadFailed = false;
 
     this.onRoundEnded = this.onRoundEnded.bind(this);
     this.onNewGame = this.onNewGame.bind(this);
@@ -198,7 +204,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     } catch (err) {
       this.verbose(1, `Database sync failed: ${err.message}`);
     }
-    await this.loadLayers();
+    await this.loadLayers().catch((err) => this.verbose(1, `Loading layers failed: ${err.message}`));
     const client = this.options.discordClient;
     const register = () =>
       this.registerCommand().catch((err) => this.verbose(1, `Registering /nextvote failed: ${err.message}`));
@@ -218,6 +224,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.server.removeListener('NEW_GAME', this.onNewGame);
     this.options.discordClient.removeListener(Events.InteractionCreate, this.onInteraction);
     this.stopRetry();
+    clearTimeout(this.lockTimer);
+    this.lockTimer = null;
   }
 
   // ---- layer source (spec 6.2) ----
@@ -225,7 +233,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   async loadLayers() {
     this.layersTriedAt = Date.now();
     const sources = [];
-    for (const url of this.options.layerSources) {
+    for (const url of [].concat(this.options.layerSources ?? [])) {
       try {
         const res = await fetch(url, { signal: AbortSignal.timeout(15e3) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -293,6 +301,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
         return;
       }
       const sub = interaction.options.getSubcommand();
+      if (!this.loaded && sub !== 'status') {
+        await interaction.reply({ content: NOT_LOADED_TEXT, ephemeral: true });
+        return;
+      }
       if (sub === 'set') await this.cmdSet(interaction);
       else if (sub === 'status') await this.cmdStatus(interaction);
       else if (sub === 'reset') await this.cmdReset(interaction);
@@ -371,6 +383,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const { list, backup } = this.state;
     const ts = (ms, style = 'R') => `<t:${Math.floor(ms / 1000)}:${style}>`;
     const lines = [this.locked() ? `**Phase:** Vote läuft (Sperre bis ${ts(this.lockedUntil, 't')})` : '**Phase:** Runde läuft'];
+    if (!this.loaded) lines.unshift(NOT_LOADED_TEXT);
     if (!list) {
       lines.push('**Admin-Liste:** keine, der Vote nutzt die Standardliste.');
     } else {
@@ -547,11 +560,25 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return this.state.backup ? Buffer.from(this.state.backup.b64, 'base64') : null;
   }
 
-  // Every unmarked file we read is the server's real list and becomes the backup.
+  // Writes truncate first, so a failed write leaves an empty file or a cut-off copy of what we were writing.
+  // ponytail: prefix check instead of temp file + rename; SFTP/FTP rename-over semantics differ per host.
+  looksTruncated(buf) {
+    const text = buf.toString();
+    const backup = this.backupBuf();
+    return (
+      !text.trim() ||
+      MARKER.startsWith(text) ||
+      Boolean(backup && buf.length < backup.length && buf.equals(backup.subarray(0, buf.length)))
+    );
+  }
+
+  // Every unmarked file we read is the server's real list and becomes the backup, unless it is a failed write.
   takeBackup(buf) {
+    if (this.looksTruncated(buf)) return false;
     if (!this.state.backup || !buf.equals(this.backupBuf())) {
       this.state.backup = { b64: buf.toString('base64'), at: Date.now() };
     }
+    return true;
   }
 
   async sync() {
@@ -578,7 +605,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async restoreFile() {
     const current = await this.readFile();
-    if (current && !isMarked(current)) return this.takeBackup(current);
+    if (current && !isMarked(current) && this.takeBackup(current)) return;
     const backup = this.backupBuf();
     if (!backup) throw new Error('keine Sicherung vorhanden, LayerVoting.cfg bleibt, wie sie ist');
     await this.writeFile(backup);
@@ -625,10 +652,26 @@ export default class MapVoteNext extends DiscordBasePlugin {
     await this.runSync();
   }
 
+  armLock(roundEndedAt) {
+    this.lockedUntil = roundEndedAt + LOCK_FOR;
+    clearTimeout(this.lockTimer);
+    this.lockTimer = setTimeout(() => this.enqueue(() => this.checkRoundOver()), Math.max(this.lockedUntil - Date.now(), 0));
+  }
+
+  // NEW_GAME can be missed (stalled log reader, map path the log regex does not match).
+  // When the lock falls off, a newer match start means the next round is running: finish ours.
+  async checkRoundOver() {
+    clearTimeout(this.lockTimer);
+    this.lockTimer = null;
+    const list = this.state.list;
+    const start = this.server.matchStartTime?.getTime();
+    if (list?.roundEndedAt && !list.done && start > list.roundEndedAt) await this.finishRound();
+  }
+
   onRoundEnded() {
     return this.enqueue(async () => {
       try {
-        this.lockedUntil = Date.now() + LOCK_FOR;
+        this.armLock(Date.now());
         const list = this.state.list;
         if (!list || list.done || list.roundEndedAt) return;
         if (!sameRound(list, this.server.matchStartTime)) return await this.discard('sie stammt aus einer früheren Runde');
@@ -647,6 +690,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
   onNewGame() {
     return this.enqueue(async () => {
       this.lockedUntil = 0;
+      clearTimeout(this.lockTimer);
+      this.lockTimer = null;
       try {
         await this.finishRound();
       } catch (err) {
@@ -677,14 +722,32 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   async recover() {
-    await this.loadState();
+    try {
+      await this.loadState();
+    } catch (err) {
+      // Never run on an empty state: set/reset would overwrite the stored backup and list.
+      this.verbose(1, `Loading state failed: ${err.message}`);
+      this.stopRetry();
+      this.retryTimer = setTimeout(() => this.enqueue(() => this.recover()), RETRY_EVERY);
+      if (!this.loadFailed) {
+        this.loadFailed = true;
+        await this.notify(`${NOT_LOADED_TEXT} Fehler: ${err.message}`);
+      }
+      return;
+    }
+    this.stopRetry();
+    this.loaded = true;
+    if (this.loadFailed) {
+      this.loadFailed = false;
+      await this.notify('✅ Zustand aus der Datenbank geladen, `/nextvote` ist wieder frei.');
+    }
     const list = this.state.list;
     if (!list) return this.initialBackup();
     if (list.done) return void (await this.runSync());
     if (list.roundEndedAt) {
       const start = this.server.matchStartTime?.getTime();
       if (start && start > list.roundEndedAt) return this.finishRound(); // new match already running
-      this.lockedUntil = list.roundEndedAt + LOCK_FOR;
+      this.armLock(list.roundEndedAt);
       return;
     }
     if (!sameRound(list, this.server.matchStartTime)) {
@@ -695,8 +758,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async initialBackup() {
     const current = await this.readFile();
-    if (current && !isMarked(current)) {
-      this.takeBackup(current);
+    if (current && !isMarked(current) && this.takeBackup(current)) {
       await this.saveSafe();
     } else if (!this.state.backup) {
       await this.notify(

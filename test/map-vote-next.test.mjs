@@ -115,12 +115,12 @@ test('plugin contract', () => {
 const T0 = Date.now() - 20 * 60e3;
 const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
 
-async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, layerCount = 2, filePath, rconFails = 0, dbFailNext = 0 } = {}) {
+async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, layerCount = 2, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, extra = {} } = {}) {
   filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
   if (file !== null) fs.writeFileSync(filePath, file); // file: null → keine Datei anlegen
   globalThis.fetch = async () => {
     if (fetchFails) throw new Error('offline');
-    return { ok: true, json: async () => LAYERS };
+    return { ok: true, json: async () => layersJson };
   };
   const rcon = {
     calls: [],
@@ -140,10 +140,14 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   const rows = new Map(state ? [[1, JSON.stringify(state)]] : []);
   const db = {
     failNext: dbFailNext,
+    findFails,
     failMsg: 'SQLITE_BUSY: database is locked',
     define: () => ({
       sync: async () => {},
-      findByPk: async (id) => (rows.has(id) ? { data: rows.get(id) } : null),
+      findByPk: async (id) => {
+        if (db.findFails-- > 0) throw new Error('connection lost');
+        return rows.has(id) ? { data: rows.get(id) } : null;
+      },
       upsert: async (v) => {
         if (db.failNext-- > 0) throw new Error(db.failMsg);
         rows.set(v.server, v.data);
@@ -159,7 +163,7 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   });
   const plugin = new MapVoteNext(
     server,
-    { discordClient: 'discord', database: 'sqlite', channelID: 'chan', adminRoleIDs: ['admin'], layerVotingPath: filePath, layerCount },
+    { discordClient: 'discord', database: 'sqlite', channelID: 'chan', adminRoleIDs: ['admin'], layerVotingPath: filePath, layerCount, ...extra },
     { discord: client, sqlite: db }
   );
   await plugin.prepareToMount();
@@ -404,4 +408,78 @@ test('handler errors never escape', async (t) => {
   t.after(() => env.plugin.unmount());
   await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }, { throws: true }));
   await env.plugin.onInteraction(interaction('status', {}, { throws: true }));
+});
+
+// ---- review fixes ----
+
+const backupText = (env) => Buffer.from(env.row().backup.b64, 'base64').toString();
+
+test('an empty file never replaces the backup', async (t) => {
+  const env = await makeEnv({ file: '', state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  assert.equal(backupText(env), ORIGINAL);
+  await env.plugin.onRoundEnded();
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), ORIGINAL);
+});
+
+test('a cut-off marker line is not taken as backup', async (t) => {
+  const env = await makeEnv({ file: MARKER.slice(0, 20), state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  assert.equal(backupText(env), ORIGINAL);
+  assert.equal(env.file(), `${MARKER}\r\nAlBasrah_AAS_v1\r\n`);
+});
+
+test('a cut-off restore is rewritten, not taken as backup', async (t) => {
+  const env = await makeEnv({ file: 'Gorodok_RAAS_v1\r\n', state: { backup: backupOf(ORIGINAL), list: listOf({ done: true }) } });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(backupText(env), ORIGINAL);
+  assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
+});
+
+test('malformed layer data never breaks startup', async (t) => {
+  const idx = buildLayerIndex([[null, 'x', { rawName: 5 }, { rawName: 'X_v1', factions: { a: 1 } },
+    { rawName: 'Y_v1', factions: [null, { factionId: 'F', availableOnTeams: 1 }] }]]);
+  assert.deepEqual(idx.get('x_v1').teams, { 1: [], 2: [] });
+  assert.deepEqual(idx.get('y_v1').teams, { 1: [], 2: [] });
+  const env = await makeEnv({ layersJson: { Maps: [null, ...LAYERS.Maps] } });
+  t.after(() => env.plugin.unmount());
+  assert.ok(env.plugin.layers.has('gorodok_raas_v1'));
+  const bad = await makeEnv({ extra: { layerSources: null } });
+  t.after(() => bad.plugin.unmount());
+  assert.equal(bad.plugin.layers.size, 0);
+});
+
+test('DB unreadable at start: commands refused, retry recovers', async (t) => {
+  const env = await makeEnv({
+    findFails: 1,
+    file: renderList(['AlBasrah_AAS_v1'], Buffer.from(ORIGINAL)).toString(),
+    state: { backup: backupOf(ORIGINAL), list: listOf({ applied: true, roundEndedAt: T0 - 60e3 }) }
+  });
+  t.after(() => env.plugin.unmount());
+  assert.ok(env.channel.sent.some((m) => m.includes('Datenbank')));
+  assert.notEqual(env.plugin.retryTimer, null);
+  for (const sub of ['set', 'reset']) {
+    const i = interaction(sub, { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
+    await env.plugin.onInteraction(i);
+    assert.match(text(i), /Datenbank/);
+  }
+  assert.equal(env.row().list.applied, true); // DB untouched
+  await env.plugin.enqueue(() => env.plugin.recover()); // what the retry timer runs
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.row().list, null);
+});
+
+test('missed NEW_GAME: list is restored once the next match runs', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  assert.notEqual(env.plugin.lockTimer, null);
+  env.server.matchStartTime = new Date(Date.now() + 1000); // new map loaded, NEW_GAME log line missed
+  await env.plugin.enqueue(() => env.plugin.checkRoundOver()); // what the lock timer runs
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.row().list, null);
+  await env.plugin.unmount();
+  assert.equal(env.plugin.lockTimer, null);
 });

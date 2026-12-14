@@ -67,12 +67,16 @@ Fehler sieht nur der Aufrufer. Erfolgsmeldungen und Status sieht der ganze Kanal
   `LayerVoting.cfg` byte-genau zurück.
 - **Sicherung:** Jede `LayerVoting.cfg`, die das Plugin liest und die nicht von ihm stammt, wird zur neuen Sicherung,
   also beim ersten Start und direkt vor jedem `set`. Vom Plugin geschriebene Dateien beginnen mit der Zeile
-  `// MapVoteNext: written by SquadJS plugin, restored after the next vote`.
+  `// MapVoteNext: written by SquadJS plugin, restored after the next vote`. Eine leere Datei oder eine
+  abgeschnittene Kopie (abgebrochener Schreibvorgang) wird nie zur Sicherung, sondern neu geschrieben.
 - **Ändert der Betreiber die Datei von Hand, während eine Liste aktiv ist,** wird seine Fassung zur Sicherung. Nach
   dem Vote kommt also sein neuester Stand zurück.
 - **Ohne aktive Liste fasst das Plugin die Datei nicht an.**
 - **Sperre:** Zwischen Rundenende und dem Start der nächsten Runde läuft der Vote, `set` ist dann gesperrt. Die
-  Sperre fällt spätestens 10 Minuten nach Rundenende von selbst.
+  Sperre fällt spätestens 10 Minuten nach Rundenende von selbst. Hat SquadJS den Rundenstart verpasst, die nächste
+  Runde läuft aber schon, kommt dann die Standardliste zurück.
+- **Datenbank beim Start nicht lesbar:** Das Plugin meldet das im Kanal, sperrt `set` und `reset` und versucht es
+  alle 60 s erneut. So überschreibt es nie die gespeicherte Sicherung mit einem leeren Zustand.
 - **Liste nicht angekommen:** Konnte die Datei bis zum Rundenende nicht geschrieben oder neu geladen werden (SFTP/RCON
   weg), versucht das Plugin es alle 60 s erneut. Klappt es bis Rundenende nicht, wird die Liste gelöscht und der
   Setzer im Kanal erwähnt.
