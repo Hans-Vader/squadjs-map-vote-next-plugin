@@ -105,6 +105,21 @@ export function isMarked(buf) {
   return buf != null && String(buf).startsWith(MARKER);
 }
 
+// Why a read of LayerVoting.cfg (Buffer, null = missing, Error = read failed) cannot become the backup.
+export function noBackupReason(read, file) {
+  const fix = 'Bitte die normale LayerVoting.cfg des Servers von Hand wieder hochladen.';
+  if (read instanceof Error) return `LayerVoting.cfg (${file}) konnte nicht gelesen werden: ${read.message}`;
+  if (read == null) return `LayerVoting.cfg gibt es unter ${file} nicht. Pfad in \`layerVotingPath\` prüfen oder die Datei hochladen.`;
+  if (isMarked(read)) {
+    return (
+      'LayerVoting.cfg enthält noch eine Liste, die das Plugin selbst geschrieben hat (erste Zeile beginnt mit ' +
+      '`// MapVoteNext`). Die ursprüngliche Liste des Servers ist nicht mehr gesichert, z. B. weil der ' +
+      `Datenbank-Eintrag des Plugins verloren ging. ${fix}`
+    );
+  }
+  return `LayerVoting.cfg ist leer oder nur teilweise geschrieben (abgebrochener Schreibvorgang). ${fix}`;
+}
+
 export function sameRound(list, matchStartTime, now = Date.now()) {
   const start = matchStartTime?.getTime(); // Invalid Date (no PLAYTIME) counts as unknown
   if (list.matchStart && Number.isFinite(start)) return Math.abs(start - list.matchStart) <= ROUND_TOLERANCE;
@@ -358,12 +373,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (this.locked()) return LOCKED_TEXT;
     if (!this.state.list || this.state.list.done) {
       // take the server's current list as backup right before we overwrite it
-      const current = await this.readFile().catch(() => null);
-      if (current && !isMarked(current)) this.takeBackup(current);
+      const current = await this.readFile().catch((err) => err);
+      const taken = Buffer.isBuffer(current) && !isMarked(current) && this.takeBackup(current);
+      if (!taken && !this.state.backup) {
+        return `❌ Nichts gesetzt, keine Sicherung der LayerVoting.cfg. ${noBackupReason(current, this.options.layerVotingPath)}`;
+      }
     }
-    if (!this.state.backup) {
-      return '❌ Keine Sicherung der LayerVoting.cfg vorhanden (Datei fehlt oder stammt vom Plugin). Erst muss eine normale LayerVoting.cfg auf dem Server liegen.';
-    }
+    if (!this.state.backup) return '❌ Nichts gesetzt, keine Sicherung der LayerVoting.cfg vorhanden.';
     try {
       await this.server.updateServerInformation(); // fresh matchStartTime for the round fingerprint
     } catch {}
@@ -798,8 +814,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       await this.saveSafe();
     } else if (!this.state.backup) {
       await this.notify(
-        '⚠️ LayerVoting.cfg fehlt oder stammt vom Plugin, und es gibt keine Sicherung. ' +
-          '`/nextvote set` ist gesperrt, bis eine normale LayerVoting.cfg auf dem Server liegt.'
+        `⚠️ Keine Sicherung der LayerVoting.cfg, \`/nextvote set\` ist gesperrt. ${noBackupReason(current, this.options.layerVotingPath)}`
       );
     }
   }

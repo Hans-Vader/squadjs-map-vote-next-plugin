@@ -60,7 +60,7 @@ fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggest } = mod;
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggest, noBackupReason } = mod;
 
 const LAYERS = {
   Maps: [
@@ -84,6 +84,13 @@ test('validateEntries reports every bad entry', () => {
   const { errors } = validateEntries(raw, IDX);
   assert.equal(errors.length, 4); // unbekannt, Format, RGF nicht Team 1, doppelt
   for (const [i, r] of [[0, raw[0]], [1, raw[1]], [2, raw[2]], [3, raw[4]]]) assert.ok(errors[i].startsWith(r), errors[i]);
+});
+
+test('noBackupReason names the actual problem', () => {
+  assert.match(noBackupReason(null, '/x/LayerVoting.cfg'), /gibt es unter \/x\/LayerVoting.cfg nicht/);
+  assert.match(noBackupReason(renderList(['A'], null), 'f'), /Plugin selbst geschrieben/);
+  assert.match(noBackupReason(Buffer.from(''), 'f'), /leer/);
+  assert.match(noBackupReason(new Error('timeout'), 'f'), /nicht gelesen werden: timeout/);
 });
 
 test('renderList keeps the backup line ending', () => {
@@ -380,7 +387,7 @@ test('set without backup on a marked file is refused', async (t) => {
   t.after(() => env.plugin.unmount());
   const i = interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
   await env.plugin.onInteraction(i);
-  assert.match(text(i), /Sicherung/);
+  assert.match(text(i), /Plugin selbst geschrieben/);
   assert.equal(env.rcon.calls.length, 0);
 });
 
@@ -570,7 +577,7 @@ for (const mode of ['sftp', 'ftp']) {
     const missing = await makeEnv({ mode, file: null });
     t.after(() => missing.plugin.unmount());
     assert.equal(missing.rows.size, 0);
-    assert.ok(missing.channel.sent.some((m) => m.includes('fehlt')));
+    assert.ok(missing.channel.sent.some((m) => m.includes('gibt es unter')));
   });
 }
 
