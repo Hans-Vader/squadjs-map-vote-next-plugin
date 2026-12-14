@@ -48,18 +48,22 @@ Copy `map-vote-next.js` to `squad-server/plugins/` and add it to `config.json`:
 | `adminRoleIDs` | yes | – | Roles allowed to use `/nextvote` |
 | `layerVotingPath` | yes | – | Path to `LayerVoting.cfg` as the transport sees it: local for `tail`, on the SFTP/FTP server otherwise |
 | `layerSources` | no | SquadLayerList `main` | `layers.json` URLs; on duplicate `rawName` the first source wins (e.g. add `…/SquadLayerList/main/mods/supermod/layers.json`) |
-| `layerCount` | no | `6` | Number of required fields in `/nextvote set` (1–25) |
+| `layerCount` | no | `6` | Number of layer fields in `/nextvote set` (1–25); only `layer1` is required |
 
 Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `factions[]` with `factionId` and
 `availableOnTeams`. The plugin skips entries without these fields; factions without a team count for no team.
+Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms unit.
 
 ## Commands
 
 - `/nextvote set layer1 … layerN` – sets the list for the next vote. Every field autocompletes from the layer
-  source. An entry is a layer ID (`Gorodok_RAAS_v1`) or a layer ID with faction exclusion `Layer|F1|F2`
-  (`AlBasrah_AAS_v1|CAF|RGF` = CAF not for team 1, RGF not for team 2). After the first `|` autocomplete suggests
-  team 1 factions, after the second team 2 factions. Invalid entries are all reported at once, and nothing is set.
-  Running `set` again replaces the list.
+  source. An entry is a layer ID (`Gorodok_RAAS_v1`) or a layer ID with one exclusion per team `Layer|Team1|Team2`
+  (`AlBasrah_AAS_v1|CAF|RGF` = CAF not for team 1, RGF not for team 2). Each team part is a faction (`CAF`), a
+  faction with unit (`CAF+Armored`: only that unit is excluded) or a unit alone (`+Armored`: that unit for every
+  faction of the team), e.g. `Gorodok_RAAS_v1|RGF+Armored|+Mechanized`. After `|` autocomplete suggests the team's
+  factions, after `+` their units. Invalid entries are all reported at once, and nothing is set.
+  Running `set` again replaces the list. Only `layer1` is required: fill as many fields as the vote should offer.
+  The vote shows at most `LayerOptionsNumber` (2–6) from `VoteConfig.cfg`.
 - `/nextvote status` – phase, active list, backup, last sync.
 - `/nextvote reset` – discards the list and restores the default list. Works during the vote too.
 
@@ -107,7 +111,8 @@ Only a real server can answer these:
 1. Does `AdminReloadServerConfig` re-read `LayerVoting.cfg` mid-round, and does the vote at round end use it?
    (According to the PoC: yes.)
 2. How many options does the vote show, and does Squad pick a subset from longer lists? → adjust `layerCount`.
-3. Are there exclusion forms other than `Layer|F1|F2`? The plugin only accepts this one.
+3. Do `Faction+Unit` and `+Unit` exclude what they should (taken from the Squad wiki, not yet seen on a server)?
+   Is more than one exclusion per team possible? The plugin accepts exactly one per team.
 4. Does a map change via `AdminChangeLayer` trigger a round end (`ROUND_ENDED`)? Then the list counts as used
    instead of discarded.
 5. Does the vote happen after round end (end screen, after `TimeBeforeVote`)? The lock depends on this.

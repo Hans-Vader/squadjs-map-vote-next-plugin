@@ -46,19 +46,43 @@ export function buildLayerIndex(sources) {
       const rawName = layer?.rawName || layer?.Name;
       if (typeof rawName !== 'string' || index.has(rawName.toLowerCase())) continue;
       const teams = { 1: [], 2: [] };
+      const units = {};
       for (const faction of Array.isArray(layer.factions) ? layer.factions : []) {
         if (typeof faction?.factionId !== 'string' || !Array.isArray(faction.availableOnTeams)) continue;
         for (const team of faction.availableOnTeams) {
           if (teams[team] && !teams[team].includes(faction.factionId)) teams[team].push(faction.factionId);
         }
+        // `types` lists the alternative unit types; the default unit (mostly CombinedArms) is only in defaultUnit
+        const types = (Array.isArray(faction.types) ? faction.types : []).filter((t) => typeof t === 'string');
+        if (String(faction.defaultUnit).includes('CombinedArms')) types.unshift('CombinedArms');
+        units[faction.factionId] = [...new Set([...(units[faction.factionId] ?? []), ...types])];
       }
-      index.set(rawName.toLowerCase(), { rawName, teams });
+      index.set(rawName.toLowerCase(), { rawName, teams, units });
     }
   }
   return index;
 }
 
 const findFaction = (layer, team, id) => layer.teams[team].find((f) => f.toLowerCase() === id.toLowerCase());
+const unitsFor = (layer, team, faction) =>
+  faction ? layer.units[faction] ?? [] : [...new Set(layer.teams[team].flatMap((f) => layer.units[f] ?? []))];
+
+// One team's exclusion: Faction, Faction+Unit, or +Unit (that unit type for every faction of the team).
+function resolveSide(layer, team, text) {
+  const [f, u, extra] = text.split('+').map((part) => part.trim());
+  if (extra !== undefined || (!f && u === undefined)) {
+    return { error: `team ${team} must be Faction, Faction+Unit or +Unit` };
+  }
+  const faction = f ? findFaction(layer, team, f) : '';
+  if (faction === undefined) {
+    return { error: `${f} is not available on team ${team} (team ${team}: ${layer.teams[team].join(', ')})` };
+  }
+  if (u === undefined) return { value: faction };
+  const units = unitsFor(layer, team, faction);
+  const unit = units.find((x) => x.toLowerCase() === u.toLowerCase());
+  if (!unit) return { error: `${u} is not a unit of ${faction || `team ${team}`} (${units.join(', ') || 'none known'})` };
+  return { value: `${faction}+${unit}` };
+}
 
 export function validateEntries(raw, index) {
   const entries = [];
@@ -67,7 +91,7 @@ export function validateEntries(raw, index) {
   for (const input of raw) {
     const parts = input.split('|').map((part) => part.trim());
     if (parts.length !== 1 && parts.length !== 3) {
-      errors.push(`${input}: format is Layer or Layer|FactionTeam1|FactionTeam2`);
+      errors.push(`${input}: format is Layer or Layer|Team1|Team2`);
       continue;
     }
     const layer = index.get(parts[0].toLowerCase());
@@ -77,14 +101,13 @@ export function validateEntries(raw, index) {
     }
     let entry = layer.rawName;
     if (parts.length === 3) {
-      const f1 = findFaction(layer, 1, parts[1]);
-      const f2 = findFaction(layer, 2, parts[2]);
-      if (!f1 || !f2) {
-        const [team, id] = !f1 ? [1, parts[1]] : [2, parts[2]];
-        errors.push(`${input}: ${id} is not available on team ${team} (team ${team}: ${layer.teams[team].join(', ')})`);
+      const sides = [resolveSide(layer, 1, parts[1]), resolveSide(layer, 2, parts[2])];
+      const bad = sides.find((side) => side.error);
+      if (bad) {
+        errors.push(`${input}: ${bad.error}`);
         continue;
       }
-      entry = `${entry}|${f1}|${f2}`;
+      entry = `${entry}|${sides[0].value}|${sides[1].value}`;
     }
     if (seen.has(entry.toLowerCase())) {
       errors.push(`${input}: duplicate`);
@@ -128,11 +151,12 @@ export function sameRound(list, matchStartTime, now = Date.now()) {
 
 export function suggest(value, index) {
   const parts = String(value ?? '').split('|').map((part) => part.trim());
-  const typed = parts.pop().toLowerCase();
+  const typed = parts.pop();
+  const has = (text, part) => text.toLowerCase().includes(part.toLowerCase());
   if (parts.length === 0) {
     const out = [];
     for (const { rawName } of index.values()) {
-      if (rawName.toLowerCase().includes(typed)) out.push({ name: rawName, value: rawName });
+      if (has(rawName, typed)) out.push({ name: rawName, value: rawName });
       if (out.length === 25) break;
     }
     return out;
@@ -141,14 +165,24 @@ export function suggest(value, index) {
   if (!layer || parts.length > 2) return [];
   const prefix = [layer.rawName];
   if (parts.length === 2) {
-    const f1 = findFaction(layer, 1, parts[1]);
-    if (!f1) return [];
-    prefix.push(f1);
+    const side1 = resolveSide(layer, 1, parts[1]);
+    if (side1.error) return [];
+    prefix.push(side1.value);
   }
-  return layer.teams[parts.length]
-    .filter((f) => f.toLowerCase().includes(typed))
-    .slice(0, 25)
-    .map((f) => ({ name: [...prefix, f].join('|'), value: [...prefix, f].join('|') }));
+  const team = parts.length;
+  let options;
+  if (typed.includes('+')) {
+    const [f, u = ''] = typed.split('+').map((part) => part.trim());
+    const faction = f ? findFaction(layer, team, f) : '';
+    if (faction === undefined) return [];
+    options = unitsFor(layer, team, faction).filter((x) => has(x, u)).map((x) => `${faction}+${x}`);
+  } else {
+    options = layer.teams[team].filter((f) => has(f, typed));
+  }
+  return options.slice(0, 25).map((option) => {
+    const entry = [...prefix, option].join('|');
+    return { name: entry, value: entry };
+  });
 }
 
 export default class MapVoteNext extends DiscordBasePlugin {
@@ -195,7 +229,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       },
       layerCount: {
         required: false,
-        description: 'Number of layer fields in /nextvote set (1–25).',
+        description: 'Number of layer fields in /nextvote set (1–25). Only layer1 is required.',
         default: 6
       }
     };
@@ -292,8 +326,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const layerOptions = Array.from({ length: count }, (_, i) => ({
       type: 3, // STRING
       name: `layer${i + 1}`,
-      description: `Layer ${i + 1}: Layer or Layer|FactionTeam1|FactionTeam2`,
-      required: true,
+      description: `Layer ${i + 1}: Layer or Layer|Team1|Team2 (exclude Faction, Faction+Unit or +Unit)`,
+      required: i === 0, // only layer1: fill as many as the vote should offer
       autocomplete: true
     }));
     await this.options.discordClient.application.commands.create(

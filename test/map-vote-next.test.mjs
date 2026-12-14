@@ -64,7 +64,13 @@ const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderLi
 
 const LAYERS = {
   Maps: [
-    { rawName: 'Gorodok_RAAS_v1', factions: [{ factionId: 'CAF', availableOnTeams: [1, 2] }, { factionId: 'RGF', availableOnTeams: [2] }] },
+    {
+      rawName: 'Gorodok_RAAS_v1',
+      factions: [
+        { factionId: 'CAF', defaultUnit: 'CAF_LO_CombinedArms', types: ['Armored', 'Motorized'], availableOnTeams: [1, 2] },
+        { factionId: 'RGF', defaultUnit: 'RGF_LO_CombinedArms', types: ['Armored', 'AirAssault'], availableOnTeams: [2] }
+      ]
+    },
     { rawName: 'AlBasrah_AAS_v1', factions: [{ factionId: 'USA', availableOnTeams: [1] }, { factionId: 'MEA', availableOnTeams: [2] }] }
   ]
 };
@@ -119,6 +125,31 @@ test('suggest layers and factions per team', () => {
   assert.deepEqual(suggest('gorodok_raas_v1|', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF']);
   assert.deepEqual(suggest('Gorodok_RAAS_v1|CAF|', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF|CAF', 'Gorodok_RAAS_v1|CAF|RGF']);
   assert.deepEqual(suggest('x|y|z|', IDX), []);
+});
+
+test('validateEntries accepts unit exclusions per team', () => {
+  assert.deepEqual(validateEntries(['gorodok_raas_v1|caf+armored|+airassault', 'Gorodok_RAAS_v1|CAF|RGF+CombinedArms'], IDX), {
+    entries: ['Gorodok_RAAS_v1|CAF+Armored|+AirAssault', 'Gorodok_RAAS_v1|CAF|RGF+CombinedArms'],
+    errors: []
+  });
+  const { errors } = validateEntries(
+    ['Gorodok_RAAS_v1|CAF+AirAssault|RGF', 'Gorodok_RAAS_v1|+Support|RGF', 'Gorodok_RAAS_v1|CAF+Armored+X|RGF', 'Gorodok_RAAS_v1||RGF'],
+    IDX
+  );
+  assert.match(errors[0], /AirAssault is not a unit of CAF \(CombinedArms, Armored, Motorized\)/);
+  assert.match(errors[1], /Support is not a unit of team 1/);
+  assert.match(errors[2], /team 1 must be Faction, Faction\+Unit or \+Unit/);
+  assert.match(errors[3], /team 1 must be/);
+});
+
+test('suggest units after +', () => {
+  assert.deepEqual(suggest('Gorodok_RAAS_v1|caf+', IDX).map((s) => s.value), [
+    'Gorodok_RAAS_v1|CAF+CombinedArms',
+    'Gorodok_RAAS_v1|CAF+Armored',
+    'Gorodok_RAAS_v1|CAF+Motorized'
+  ]);
+  assert.deepEqual(suggest('Gorodok_RAAS_v1|CAF+Armored|+air', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF+Armored|+AirAssault']);
+  assert.deepEqual(suggest('Gorodok_RAAS_v1|XXX+', IDX), []);
 });
 
 test('buildLayerIndex: first source wins', () => {
@@ -334,7 +365,8 @@ test('registers /nextvote with layerCount fields', async (t) => {
   assert.equal(data.name, 'nextvote');
   const set = data.options.find((o) => o.name === 'set');
   assert.equal(set.options.length, 2);
-  assert.ok(set.options.every((o) => o.required && o.autocomplete));
+  assert.ok(set.options.every((o) => o.autocomplete));
+  assert.deepEqual(set.options.map((o) => o.required), [true, false]);
 });
 
 test('registers after ready', async (t) => {
