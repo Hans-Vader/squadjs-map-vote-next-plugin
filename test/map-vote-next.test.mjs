@@ -82,15 +82,15 @@ test('validateEntries normalizes case', () => {
 test('validateEntries reports every bad entry', () => {
   const raw = ['Nope_v1', 'Gorodok_RAAS_v1|CAF', 'Gorodok_RAAS_v1|RGF|CAF', 'AlBasrah_AAS_v1', 'albasrah_aas_v1'];
   const { errors } = validateEntries(raw, IDX);
-  assert.equal(errors.length, 4); // unbekannt, Format, RGF nicht Team 1, doppelt
+  assert.equal(errors.length, 4); // unknown, format, RGF not on team 1, duplicate
   for (const [i, r] of [[0, raw[0]], [1, raw[1]], [2, raw[2]], [3, raw[4]]]) assert.ok(errors[i].startsWith(r), errors[i]);
 });
 
 test('noBackupReason names the actual problem', () => {
-  assert.match(noBackupReason(null, '/x/LayerVoting.cfg'), /gibt es unter \/x\/LayerVoting.cfg nicht/);
-  assert.match(noBackupReason(renderList(['A'], null), 'f'), /Plugin selbst geschrieben/);
-  assert.match(noBackupReason(Buffer.from(''), 'f'), /leer/);
-  assert.match(noBackupReason(new Error('timeout'), 'f'), /nicht gelesen werden: timeout/);
+  assert.match(noBackupReason(null, '/x/LayerVoting.cfg'), /no LayerVoting.cfg at \/x\/LayerVoting.cfg/);
+  assert.match(noBackupReason(renderList(['A'], null), 'f'), /plugin wrote itself/);
+  assert.match(noBackupReason(Buffer.from(''), 'f'), /empty/);
+  assert.match(noBackupReason(new Error('timeout'), 'f'), /Could not read .*: timeout/);
 });
 
 test('renderList keeps the backup line ending', () => {
@@ -150,7 +150,7 @@ const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
 async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, layerCount = 2, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, extra = {}, mode = 'tail', serverId = 1, sftp = {} } = {}) {
   filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
   const store = { sftp: sftpStub.files, ftp: ftpStub.files }[mode]; // remote file systems; tail = local disk
-  if (file !== null) (store ? store.set(filePath, Buffer.from(file)) : fs.writeFileSync(filePath, file)); // file: null → keine Datei
+  if (file !== null) (store ? store.set(filePath, Buffer.from(file)) : fs.writeFileSync(filePath, file)); // file: null → no file
   globalThis.fetch = async () => {
     if (fetchFails) throw new Error('offline');
     return { ok: true, json: async () => layersJson };
@@ -223,7 +223,7 @@ test('full round: restore after restart, consume, restore at NEW_GAME, duplicate
   assert.equal(env.file(), `${MARKER}\r\nAlBasrah_AAS_v1\r\n`);
   assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
   assert.equal(env.row().list.applied, true);
-  assert.ok(env.channel.sent.some((m) => m.includes('Nach Neustart wiederhergestellt')));
+  assert.ok(env.channel.sent.some((m) => m.includes('Restored after restart')));
   await env.plugin.onRoundEnded();
   await env.plugin.onRoundEnded();
   assert.equal(typeof env.row().list.roundEndedAt, 'number');
@@ -232,7 +232,7 @@ test('full round: restore after restart, consume, restore at NEW_GAME, duplicate
   assert.equal(env.file(), ORIGINAL);
   assert.equal(env.row().list, null);
   assert.equal(env.plugin.locked(), false);
-  assert.ok(env.channel.sent.at(-1).includes('Standardliste wieder aktiv'));
+  assert.ok(env.channel.sent.at(-1).includes('default list active again'));
   const n = env.channel.sent.length;
   await env.plugin.onNewGame();
   assert.equal(env.channel.sent.length, n);
@@ -246,7 +246,7 @@ test('restart across a round boundary discards the list', async (t) => {
   t.after(() => env.plugin.unmount());
   assert.equal(env.file(), ORIGINAL);
   assert.equal(env.row().list, null);
-  assert.ok(env.channel.sent.some((m) => m.includes('<@u1>') && m.includes('verworfen')));
+  assert.ok(env.channel.sent.some((m) => m.includes('<@u1>') && m.includes('discarded')));
 });
 
 test('NEW_GAME without ROUND_ENDED discards', async (t) => {
@@ -254,20 +254,20 @@ test('NEW_GAME without ROUND_ENDED discards', async (t) => {
   t.after(() => env.plugin.unmount());
   await env.plugin.onNewGame();
   assert.equal(env.file(), ORIGINAL);
-  assert.ok(env.channel.sent.at(-1).includes('<@u1>') && env.channel.sent.at(-1).includes('verworfen'));
+  assert.ok(env.channel.sent.at(-1).includes('<@u1>') && env.channel.sent.at(-1).includes('discarded'));
 });
 
 test('missed list: reload failed until round end', async (t) => {
   const env = await makeEnv({ rconFails: 1, state: { backup: backupOf(ORIGINAL), list: listOf() } });
   t.after(() => env.plugin.unmount());
   assert.equal(env.row().list.applied, false);
-  assert.equal(env.channel.sent.filter((m) => m.includes('fehlgeschlagen')).length, 1);
+  assert.equal(env.channel.sent.filter((m) => m.includes('failed')).length, 1);
   assert.notEqual(env.plugin.retryTimer, null);
   await env.plugin.onRoundEnded();
   assert.equal(env.plugin.retryTimer, null);
   await env.plugin.onNewGame();
   assert.equal(env.file(), ORIGINAL);
-  assert.ok(env.channel.sent.at(-1).includes('<@u1>') && env.channel.sent.at(-1).includes('nicht beim Server angekommen'));
+  assert.ok(env.channel.sent.at(-1).includes('<@u1>') && env.channel.sent.at(-1).includes('did not reach the server'));
 });
 
 test('consumed list after restart', async (t) => {
@@ -370,15 +370,15 @@ test('set rejections', async (t) => {
   };
   const ok = { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' };
   assert.equal((await run(ok, { channelId: 'other' })).log.length, 0);
-  assert.match(text(await run(ok, { roles: [] })), /Berechtigung/);
+  assert.match(text(await run(ok, { roles: [] })), /not allowed/);
   assert.match(text(await run({ layer1: 'Nope_v1', layer2: 'AlBasrah_AAS_v1' })), /Nope_v1/);
   env.db.failNext = 1;
   env.db.failMsg = 'disk full';
-  assert.match(text(await run(ok)), /Speichern/);
+  assert.match(text(await run(ok)), /Saving failed/);
   assert.equal(env.file(), ORIGINAL);
   assert.equal(env.plugin.state.list, null);
   await env.plugin.onRoundEnded();
-  assert.match(text(await run(ok)), /Vote läuft/);
+  assert.match(text(await run(ok)), /Vote in progress/);
   assert.equal(env.file(), ORIGINAL);
 });
 
@@ -387,7 +387,7 @@ test('set without backup on a marked file is refused', async (t) => {
   t.after(() => env.plugin.unmount());
   const i = interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
   await env.plugin.onInteraction(i);
-  assert.match(text(i), /Plugin selbst geschrieben/);
+  assert.match(text(i), /plugin wrote itself/);
   assert.equal(env.rcon.calls.length, 0);
 });
 
@@ -396,7 +396,7 @@ test('set warns when the next layer is fixed', async (t) => {
   t.after(() => env.plugin.unmount());
   env.server.nextLayerToBeVoted = false;
   await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }));
-  assert.match(env.channel.sent.at(-1), /fest gesetzt/);
+  assert.match(env.channel.sent.at(-1), /fixed the next layer/);
 });
 
 test('status and reset during the lock', async (t) => {
@@ -408,7 +408,7 @@ test('status and reset during the lock', async (t) => {
   assert.equal(s.log[0].type, 'reply');
   assert.ok(!s.log[0].payload.flags);
   assert.match(text(s), /Gorodok_RAAS_v1/);
-  assert.match(text(s), /Sicherung/);
+  assert.match(text(s), /Backup/);
   await env.plugin.onRoundEnded();
   await env.plugin.onInteraction(interaction('reset'));
   assert.equal(env.file(), ORIGINAL);
@@ -434,7 +434,7 @@ test('layer source offline', async (t) => {
   assert.deepEqual(a.log, [{ type: 'respond', payload: [] }]);
   const i = interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
   await env.plugin.onInteraction(i);
-  assert.match(text(i), /Layer-Quelle/);
+  assert.match(text(i), /Layer source/);
 });
 
 test('handler errors never escape', async (t) => {
@@ -492,12 +492,12 @@ test('DB unreadable at start: commands refused, retry recovers', async (t) => {
     state: { backup: backupOf(ORIGINAL), list: listOf({ applied: true, roundEndedAt: T0 - 60e3 }) }
   });
   t.after(() => env.plugin.unmount());
-  assert.ok(env.channel.sent.some((m) => m.includes('Datenbank')));
+  assert.ok(env.channel.sent.some((m) => m.includes('database')));
   assert.notEqual(env.plugin.retryTimer, null);
   for (const sub of ['set', 'reset']) {
     const i = interaction(sub, { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
     await env.plugin.onInteraction(i);
-    assert.match(text(i), /Datenbank/);
+    assert.match(text(i), /database/);
   }
   assert.equal(env.row().list.applied, true); // DB untouched
   await env.plugin.enqueue(() => env.plugin.recover()); // what the retry timer runs
@@ -531,7 +531,7 @@ test('an invalid match start time falls back to the age rule', () => {
 
 test('wrong faction error names only the affected team', () => {
   const [error] = validateEntries(['Gorodok_RAAS_v1|RGF|CAF'], IDX).errors;
-  assert.match(error, /Team 1: CAF/);
+  assert.match(error, /team 1: CAF/);
   assert.doesNotMatch(error, /Team 2/);
 });
 
@@ -542,7 +542,7 @@ test('error reply stays within 2000 characters', async (t) => {
   const i = interaction('set', values);
   await env.plugin.onInteraction(i);
   assert.ok(text(i).length <= 2000, `length ${text(i).length}`);
-  assert.match(text(i), /weitere/);
+  assert.match(text(i), /more/);
 });
 
 test('round-change messages report a failed restore instead of success', async (t) => {
@@ -551,8 +551,8 @@ test('round-change messages report a failed restore instead of success', async (
   await env.plugin.onRoundEnded();
   env.rcon.failNext = 1;
   await env.plugin.onNewGame();
-  assert.ok(!env.channel.sent.some((m) => m.includes('Standardliste wieder aktiv')));
-  assert.match(env.channel.sent.at(-1), /noch nicht zurückgesetzt/);
+  assert.ok(!env.channel.sent.some((m) => m.includes('default list active again')));
+  assert.match(env.channel.sent.at(-1), /could not be restored yet/);
 });
 
 test('state table name is fixed', async (t) => {
@@ -577,7 +577,7 @@ for (const mode of ['sftp', 'ftp']) {
     const missing = await makeEnv({ mode, file: null });
     t.after(() => missing.plugin.unmount());
     assert.equal(missing.rows.size, 0);
-    assert.ok(missing.channel.sent.some((m) => m.includes('gibt es unter')));
+    assert.ok(missing.channel.sent.some((m) => m.includes(`on the ${mode.toUpperCase()} server`)));
   });
 }
 
@@ -589,7 +589,7 @@ test('sftp: a write that silently came out short is undone and not reloaded', as
   assert.equal(env.file(), ORIGINAL);
   assert.deepEqual(env.rcon.calls, []);
   assert.equal(env.plugin.lastSync.ok, false);
-  assert.ok(env.channel.sent.some((m) => m.includes('fehlgeschlagen')));
+  assert.ok(env.channel.sent.some((m) => m.includes('failed')));
 });
 
 test('sftp: a silently short restore is not reloaded and the retry repairs it', async (t) => {
@@ -600,7 +600,7 @@ test('sftp: a silently short restore is not reloaded and the retry repairs it', 
   sftpStub.faults.shortPut = 1;
   await env.plugin.onNewGame();
   assert.equal(env.rcon.calls.length, reloads);
-  assert.match(env.channel.sent.at(-1), /noch nicht zurückgesetzt/);
+  assert.match(env.channel.sent.at(-1), /could not be restored yet/);
   assert.equal(await env.plugin.runSync(), true);
   assert.equal(env.file(), ORIGINAL);
   assert.equal(env.rcon.calls.length, reloads + 1);

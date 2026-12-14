@@ -19,6 +19,8 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
 - **File access:** The plugin writes the same way SquadJS reads the logs: `logReaderMode` `tail` (local), `sftp` or
   `ftp` in the **server block** of the SquadJS config. Credentials live only there, never in the plugin options:
   SquadJS regularly sends plugin options to the SquadJS API.
+  With `sftp`/`ftp`, `layerVotingPath` is the path the SFTP/FTP login sees (same root as `logDir`), not a path inside
+  the SquadJS container, even if the folder is also mounted there.
 
 ## Installation
 

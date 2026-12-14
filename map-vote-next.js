@@ -17,21 +17,21 @@ const RETRY_EVERY = 60e3;
 const RELOAD = 'AdminReloadServerConfig';
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
-  '⏳ Vote läuft gerade: `/nextvote set` ist bis zum Start der nächsten Runde gesperrt. `/nextvote reset` geht weiterhin.';
+  '⏳ Vote in progress: `/nextvote set` is locked until the next round starts. `/nextvote reset` still works.';
 const NOT_LOADED_TEXT =
-  '⚠️ Der Zustand konnte nicht aus der Datenbank geladen werden. `/nextvote set` und `reset` sind gesperrt, bis das klappt (neuer Versuch alle 60 s).';
+  '⚠️ Could not load the state from the database. `/nextvote set` and `reset` are locked until it works (retrying every 60 s).';
 const FIXED_WARNING =
-  '⚠️ Ein Admin hat den nächsten Layer fest gesetzt (AdminSetNextLayer). Der Vote findet dann womöglich nicht statt.';
+  '⚠️ An admin has fixed the next layer (AdminSetNextLayer). The vote may not happen.';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const listText = (entries) => entries.map((e) => `\`${e}\``).join(', ');
-const RESTORE_PENDING = '⚠️ Die Standardliste konnte noch nicht zurückgesetzt werden, neuer Versuch alle 60 s.';
+const RESTORE_PENDING = '⚠️ The default list could not be restored yet, retrying every 60 s.';
 
 // Discord rejects messages over 2000 characters.
 function clipLines(lines, max = 2000) {
   let text = '';
   for (const [i, line] of lines.entries()) {
-    const more = `\n… und ${lines.length - i} weitere`;
+    const more = `\n… and ${lines.length - i} more`;
     if (text.length + line.length + 1 + more.length > max) return text + more;
     text += (i ? '\n' : '') + line;
   }
@@ -67,12 +67,12 @@ export function validateEntries(raw, index) {
   for (const input of raw) {
     const parts = input.split('|').map((part) => part.trim());
     if (parts.length !== 1 && parts.length !== 3) {
-      errors.push(`${input}: Format ist Layer oder Layer|FraktionTeam1|FraktionTeam2`);
+      errors.push(`${input}: format is Layer or Layer|FactionTeam1|FactionTeam2`);
       continue;
     }
     const layer = index.get(parts[0].toLowerCase());
     if (!layer) {
-      errors.push(`${input}: Layer unbekannt`);
+      errors.push(`${input}: unknown layer`);
       continue;
     }
     let entry = layer.rawName;
@@ -81,13 +81,13 @@ export function validateEntries(raw, index) {
       const f2 = findFaction(layer, 2, parts[2]);
       if (!f1 || !f2) {
         const [team, id] = !f1 ? [1, parts[1]] : [2, parts[2]];
-        errors.push(`${input}: ${id} gibt es auf Team ${team} nicht (Team ${team}: ${layer.teams[team].join(', ')})`);
+        errors.push(`${input}: ${id} is not available on team ${team} (team ${team}: ${layer.teams[team].join(', ')})`);
         continue;
       }
       entry = `${entry}|${f1}|${f2}`;
     }
     if (seen.has(entry.toLowerCase())) {
-      errors.push(`${input}: doppelt`);
+      errors.push(`${input}: duplicate`);
       continue;
     }
     seen.add(entry.toLowerCase());
@@ -106,18 +106,18 @@ export function isMarked(buf) {
 }
 
 // Why a read of LayerVoting.cfg (Buffer, null = missing, Error = read failed) cannot become the backup.
+// `file` is the path plus where it was looked for, see fileWhere().
 export function noBackupReason(read, file) {
-  const fix = 'Bitte die normale LayerVoting.cfg des Servers von Hand wieder hochladen.';
-  if (read instanceof Error) return `LayerVoting.cfg (${file}) konnte nicht gelesen werden: ${read.message}`;
-  if (read == null) return `LayerVoting.cfg gibt es unter ${file} nicht. Pfad in \`layerVotingPath\` prüfen oder die Datei hochladen.`;
+  const fix = "Please upload the server's normal LayerVoting.cfg again by hand.";
+  if (read instanceof Error) return `Could not read LayerVoting.cfg (${file}): ${read.message}`;
+  if (read == null) return `There is no LayerVoting.cfg at ${file}. Check \`layerVotingPath\` or upload the file.`;
   if (isMarked(read)) {
     return (
-      'LayerVoting.cfg enthält noch eine Liste, die das Plugin selbst geschrieben hat (erste Zeile beginnt mit ' +
-      '`// MapVoteNext`). Die ursprüngliche Liste des Servers ist nicht mehr gesichert, z. B. weil der ' +
-      `Datenbank-Eintrag des Plugins verloren ging. ${fix}`
+      'LayerVoting.cfg still holds a list the plugin wrote itself (first line starts with `// MapVoteNext`). ' +
+      `The server's original list is no longer backed up, e.g. because the plugin's database row was lost. ${fix}`
     );
   }
-  return `LayerVoting.cfg ist leer oder nur teilweise geschrieben (abgebrochener Schreibvorgang). ${fix}`;
+  return `LayerVoting.cfg is empty or only partly written (aborted write). ${fix}`;
 }
 
 export function sameRound(list, matchStartTime, now = Date.now()) {
@@ -153,7 +153,7 @@ export function suggest(value, index) {
 
 export default class MapVoteNext extends DiscordBasePlugin {
   static get description() {
-    return 'Admins legen per Discord-Slash-Befehl die Layer für den nächsten Map-Vote fest (LayerVoting.cfg).';
+    return 'Admins set the layers for the next map vote via a Discord slash command (LayerVoting.cfg).';
   }
 
   static get defaultEnabled() {
@@ -166,36 +166,36 @@ export default class MapVoteNext extends DiscordBasePlugin {
       database: {
         required: true,
         connector: 'sequelize',
-        description: 'Sequelize-Connector für den Plugin-Zustand.',
+        description: 'Sequelize connector for the plugin state.',
         default: 'sqlite'
       },
       channelID: {
         required: true,
-        description: 'Discord-Kanal für /nextvote und Meldungen.',
+        description: 'Discord channel for /nextvote and notifications.',
         default: '',
         example: '667741905228136459'
       },
       adminRoleIDs: {
         required: true,
-        description: 'Discord-Rollen, die /nextvote nutzen dürfen.',
+        description: 'Discord roles allowed to use /nextvote.',
         default: [],
         example: ['667741905228136459']
       },
       layerVotingPath: {
         required: true,
         description:
-          'Pfad zur LayerVoting.cfg, wie ihn der logReaderMode-Transport sieht (lokal bzw. auf dem SFTP/FTP-Server).',
+          'Path to LayerVoting.cfg as the logReaderMode transport sees it (local, or on the SFTP/FTP server).',
         default: '',
         example: '/SquadGame/ServerConfig/LayerVoting.cfg'
       },
       layerSources: {
         required: false,
-        description: 'URLs zu layers.json-Dateien (SquadLayerList-Format). Bei gleichem rawName gewinnt die erste.',
+        description: 'URLs of layers.json files (SquadLayerList format). On equal rawName the first one wins.',
         default: ['https://raw.githubusercontent.com/fantinodavide/SquadLayerList/main/layers.json']
       },
       layerCount: {
         required: false,
-        description: 'Anzahl der Layer-Felder in /nextvote set (1–25).',
+        description: 'Number of layer fields in /nextvote set (1–25).',
         default: 6
       }
     };
@@ -292,18 +292,18 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const layerOptions = Array.from({ length: count }, (_, i) => ({
       type: 3, // STRING
       name: `layer${i + 1}`,
-      description: `Layer ${i + 1}: Layer oder Layer|FraktionTeam1|FraktionTeam2`,
+      description: `Layer ${i + 1}: Layer or Layer|FactionTeam1|FactionTeam2`,
       required: true,
       autocomplete: true
     }));
     await this.options.discordClient.application.commands.create(
       {
         name: 'nextvote',
-        description: 'Layer für den nächsten Map-Vote',
+        description: 'Layers for the next map vote',
         options: [
-          { type: 1, name: 'set', description: 'Layer für den nächsten Vote setzen', options: layerOptions },
-          { type: 1, name: 'status', description: 'Aktuellen Stand anzeigen' },
-          { type: 1, name: 'reset', description: 'Admin-Liste verwerfen, Standardliste zurück' }
+          { type: 1, name: 'set', description: 'Set the layers for the next vote', options: layerOptions },
+          { type: 1, name: 'status', description: 'Show the current state' },
+          { type: 1, name: 'reset', description: 'Discard the admin list, restore the default list' }
         ]
       },
       this.channel.guildId
@@ -328,7 +328,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       }
       if (!interaction.isChatInputCommand()) return;
       if (!this.isAdmin(interaction.member)) {
-        await interaction.reply({ content: '⛔ Keine Berechtigung für /nextvote.', flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: '⛔ You are not allowed to use /nextvote.', flags: MessageFlags.Ephemeral });
         return;
       }
       const sub = interaction.options.getSubcommand();
@@ -352,7 +352,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await this.ensureLayers();
     if (this.layers.size === 0) {
-      await interaction.editReply('⚠️ Layer-Quelle nicht erreichbar, nichts gesetzt. Bitte in einer Minute erneut versuchen.');
+      await interaction.editReply('⚠️ Layer source unreachable, nothing set. Please try again in a minute.');
       return;
     }
     const raw = [];
@@ -362,7 +362,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
     const { entries, errors } = validateEntries(raw, this.layers);
     if (errors.length || !entries.length) {
-      await interaction.editReply(clipLines(['❌ Nichts gesetzt:', ...(errors.length ? errors.map((e) => `• ${e}`) : ['• keine Layer angegeben'])]));
+      await interaction.editReply(clipLines(['❌ Nothing set:', ...(errors.length ? errors.map((e) => `• ${e}`) : ['• no layers given'])]));
       return;
     }
     await interaction.editReply(await this.enqueue(() => this.applySet(entries, interaction)));
@@ -376,10 +376,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
       const current = await this.readFile().catch((err) => err);
       const taken = Buffer.isBuffer(current) && !isMarked(current) && this.takeBackup(current);
       if (!taken && !this.state.backup) {
-        return `❌ Nichts gesetzt, keine Sicherung der LayerVoting.cfg. ${noBackupReason(current, this.options.layerVotingPath)}`;
+        return `❌ Nothing set, no backup of LayerVoting.cfg. ${noBackupReason(current, this.fileWhere())}`;
       }
     }
-    if (!this.state.backup) return '❌ Nichts gesetzt, keine Sicherung der LayerVoting.cfg vorhanden.';
+    if (!this.state.backup) return '❌ Nothing set, no backup of LayerVoting.cfg.';
     try {
       await this.server.updateServerInformation(); // fresh matchStartTime for the round fingerprint
     } catch {}
@@ -398,42 +398,42 @@ export default class MapVoteNext extends DiscordBasePlugin {
       await this.save(); // DB first, then file
     } catch (err) {
       this.state.list = previous;
-      return `❌ Speichern fehlgeschlagen (${err.message}), nichts gesetzt.`;
+      return `❌ Saving failed (${err.message}), nothing set.`;
     }
     const ok = await this.runSync();
     const lines = [
-      `🗳️ **Nächster Vote**, gesetzt von ${setterName}:`,
+      `🗳️ **Next vote**, set by ${setterName}:`,
       ...entries.map((e, i) => `${i + 1}. \`${e}\``),
-      ok ? '✅ Auf dem Server aktiv.' : '⚠️ Noch nicht auf dem Server, neuer Versuch alle 60 s.'
+      ok ? '✅ Active on the server.' : '⚠️ Not on the server yet, retrying every 60 s.'
     ];
     if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
     await this.notify(lines.join('\n'));
-    return 'Gesetzt.';
+    return 'Set.';
   }
 
   async cmdStatus(interaction) {
     const { list, backup } = this.state;
     const ts = (ms, style = 'R') => `<t:${Math.floor(ms / 1000)}:${style}>`;
-    const lines = [this.locked() ? `**Phase:** Vote läuft (Sperre bis ${ts(this.lockedUntil, 't')})` : '**Phase:** Runde läuft'];
+    const lines = [this.locked() ? `**Phase:** vote in progress (locked until ${ts(this.lockedUntil, 't')})` : '**Phase:** round in progress'];
     if (!this.loaded) lines.unshift(NOT_LOADED_TEXT);
     if (!list) {
-      lines.push('**Admin-Liste:** keine, der Vote nutzt die Standardliste.');
+      lines.push('**Admin list:** none, the vote uses the default list.');
     } else {
       const phase = list.done
-        ? 'wird zurückgesetzt'
+        ? 'being restored'
         : list.roundEndedAt
         ? list.applied
-          ? 'verbraucht'
-          : 'verpasst'
+          ? 'used'
+          : 'missed'
         : list.applied
-        ? 'aktiv, auf dem Server'
-        : 'aktiv, noch nicht auf dem Server';
-      lines.push(`**Admin-Liste** (${phase}) von ${list.setterName}, ${ts(list.setAt)}:`);
+        ? 'active, on the server'
+        : 'active, not on the server yet';
+      lines.push(`**Admin list** (${phase}) by ${list.setterName}, ${ts(list.setAt)}:`);
       lines.push(...list.entries.map((e, i) => `${i + 1}. \`${e}\``));
     }
-    lines.push(backup ? `**Sicherung:** vorhanden, Stand ${ts(backup.at)}` : '**Sicherung:** keine Sicherung vorhanden');
+    lines.push(backup ? `**Backup:** present, taken ${ts(backup.at)}` : '**Backup:** none');
     if (this.lastSync) {
-      lines.push(`**Letzter Abgleich:** ${this.lastSync.ok ? 'ok' : `fehlgeschlagen (${this.lastSync.error})`}, ${ts(this.lastSync.at)}`);
+      lines.push(`**Last sync:** ${this.lastSync.ok ? 'ok' : `failed (${this.lastSync.error})`}, ${ts(this.lastSync.at)}`);
     }
     if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
     await interaction.reply({ content: clipLines(lines) });
@@ -457,12 +457,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
       }
     });
     if (error) {
-      await interaction.editReply(`⚠️ Zurücksetzen fehlgeschlagen: ${error}`);
+      await interaction.editReply(`⚠️ Reset failed: ${error}`);
       return;
     }
-    await interaction.editReply('Zurückgesetzt.');
+    await interaction.editReply('Reset.');
     const name = interaction.member?.displayName ?? interaction.user.username;
-    await this.notify(`↩️ ${name} hat die Admin-Liste zurückgesetzt. Die Standardliste ist aktiv.`);
+    await this.notify(`↩️ ${name} reset the admin list. The default list is active.`);
   }
 
   // ---- queue, database, messages ----
@@ -544,6 +544,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return ops.fs();
   }
 
+  // Path plus transport, so a "missing" report says where the plugin looked.
+  fileWhere() {
+    const mode = this.server.options.logReaderMode;
+    const via = mode === 'sftp' || mode === 'ftp' ? `on the ${mode.toUpperCase()} server (logReaderMode "${mode}")` : 'on the local file system';
+    return `${this.options.layerVotingPath} ${via}`;
+  }
+
   readFile() {
     const file = this.options.layerVotingPath;
     return this.transport({
@@ -582,7 +589,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     });
     const written = await this.readFile();
     if (!written || !written.equals(buf)) {
-      throw new Error(`LayerVoting.cfg nicht vollständig geschrieben (${written?.length ?? 0} von ${buf.length} Bytes)`);
+      throw new Error(`LayerVoting.cfg not fully written (${written?.length ?? 0} of ${buf.length} bytes)`);
     }
   }
 
@@ -653,7 +660,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const current = await this.readFile();
     if (current && !isMarked(current) && this.takeBackup(current)) return;
     const backup = this.backupBuf();
-    if (!backup) throw new Error('keine Sicherung vorhanden, LayerVoting.cfg bleibt, wie sie ist');
+    if (!backup) throw new Error('no backup, LayerVoting.cfg stays as it is');
     await this.writeFile(backup);
     await this.reload();
   }
@@ -670,7 +677,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.lastSync = { ok: true, at: Date.now() };
       if (this.failing) {
         this.failing = false;
-        await this.notify('✅ Abgleich der LayerVoting.cfg wieder erfolgreich.');
+        await this.notify('✅ LayerVoting.cfg sync works again.');
       }
       return true;
     } catch (err) {
@@ -679,7 +686,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.retryTimer = setTimeout(() => this.enqueue(() => this.runSync()), RETRY_EVERY);
       if (!this.failing) {
         this.failing = true;
-        await this.notify(`⚠️ Abgleich der LayerVoting.cfg fehlgeschlagen: ${err.message}. Neuer Versuch alle 60 s.`);
+        await this.notify(`⚠️ LayerVoting.cfg sync failed: ${err.message}. Retrying every 60 s.`);
       }
       return false;
     }
@@ -693,8 +700,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
     await this.saveSafe();
     const restored = await this.runSync();
     await this.notify(
-      `<@${list.setterId}> Deine Liste für den nächsten Vote (${listText(list.entries)}) wurde verworfen: ${reason}. ` +
-        `${restored ? 'Die Standardliste ist wieder aktiv.' : RESTORE_PENDING} Bitte bei Bedarf neu setzen.`
+      `<@${list.setterId}> Your list for the next vote (${listText(list.entries)}) was discarded: ${reason}. ` +
+        `${restored ? 'The default list is active again.' : RESTORE_PENDING} Please set it again if needed.`
     );
   }
 
@@ -720,7 +727,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
         this.armLock(Date.now());
         const list = this.state.list;
         if (!list || list.done || list.roundEndedAt) return;
-        if (!sameRound(list, this.server.matchStartTime)) return await this.discard('sie stammt aus einer früheren Runde');
+        if (!sameRound(list, this.server.matchStartTime)) return await this.discard('it is from an earlier round');
         list.roundEndedAt = Date.now();
         if (!list.applied) {
           this.stopRetry(); // missed: the NEW_GAME message replaces the retry
@@ -754,7 +761,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const list = this.state.list;
     if (!list || list.done) return;
     if (!list.roundEndedAt) {
-      return this.discard('eine neue Runde ist ohne Vote gestartet (Gameserver-Neustart oder Mapwechsel durch einen Admin)');
+      return this.discard('a new round started without a vote (game server restart or map change by an admin)');
     }
     list.done = true;
     await this.saveSafe();
@@ -762,13 +769,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (list.applied) {
       await this.notify(
         restored
-          ? '🗳️ Vote gelaufen, Standardliste wieder aktiv. Die nächste Liste kann gesetzt werden.'
-          : `🗳️ Vote gelaufen. ${RESTORE_PENDING}`
+          ? '🗳️ Vote done, default list active again. The next list can be set.'
+          : `🗳️ Vote done. ${RESTORE_PENDING}`
       );
     } else {
       await this.notify(
-        `<@${list.setterId}> Deine Liste (${listText(list.entries)}) ist nicht beim Server angekommen, ` +
-          `der Vote lief mit der Standardliste. Bitte neu setzen.${restored ? '' : ` ${RESTORE_PENDING}`}`
+        `<@${list.setterId}> Your list (${listText(list.entries)}) did not reach the server, ` +
+          `the vote ran with the default list. Please set it again.${restored ? '' : ` ${RESTORE_PENDING}`}`
       );
     }
   }
@@ -783,7 +790,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.retryTimer = setTimeout(() => this.enqueue(() => this.recover()), RETRY_EVERY);
       if (!this.loadFailed) {
         this.loadFailed = true;
-        await this.notify(`${NOT_LOADED_TEXT} Fehler: ${err.message}`);
+        await this.notify(`${NOT_LOADED_TEXT} Error: ${err.message}`);
       }
       return;
     }
@@ -791,7 +798,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.loaded = true;
     if (this.loadFailed) {
       this.loadFailed = false;
-      await this.notify('✅ Zustand aus der Datenbank geladen, `/nextvote` ist wieder frei.');
+      await this.notify('✅ State loaded from the database, `/nextvote` is unlocked.');
     }
     const list = this.state.list;
     if (!list) return this.initialBackup();
@@ -803,9 +810,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
       return;
     }
     if (!sameRound(list, this.server.matchStartTime)) {
-      return this.discard('SquadJS war über ein Rundenende hinweg offline');
+      return this.discard('SquadJS was offline across a round end');
     }
-    if (await this.runSync()) await this.notify(`♻️ Nach Neustart wiederhergestellt: ${listText(list.entries)}`);
+    if (await this.runSync()) await this.notify(`♻️ Restored after restart: ${listText(list.entries)}`);
   }
 
   async initialBackup() {
@@ -814,7 +821,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       await this.saveSafe();
     } else if (!this.state.backup) {
       await this.notify(
-        `⚠️ Keine Sicherung der LayerVoting.cfg, \`/nextvote set\` ist gesperrt. ${noBackupReason(current, this.options.layerVotingPath)}`
+        `⚠️ No backup of LayerVoting.cfg, \`/nextvote set\` is locked. ${noBackupReason(current, this.fileWhere())}`
       );
     }
   }
