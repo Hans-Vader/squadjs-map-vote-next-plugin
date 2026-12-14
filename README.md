@@ -1,29 +1,28 @@
-# MapVoteNext – SquadJS-Plugin
+# MapVoteNext – SquadJS plugin
 
-Admins legen in einem Discord-Kanal fest, welche Layer beim **nächsten** Map-Vote zur Wahl stehen. Das Plugin
-schreibt dafür `LayerVoting.cfg` auf den Gameserver, schickt `AdminReloadServerConfig` per RCON und setzt nach dem
-Vote die vorher aktive `LayerVoting.cfg` wieder ein. Der Zustand liegt in der Datenbank. Nach einem Absturz von
-SquadJS oder des Gameservers stellt das Plugin den passenden Stand wieder her.
+Admins pick in a Discord channel which layers the **next** map vote offers. The plugin writes `LayerVoting.cfg` on
+the game server, sends `AdminReloadServerConfig` via RCON and, after the vote, puts back the `LayerVoting.cfg` that
+was active before. State lives in the database. After a crash of SquadJS or the game server, the plugin restores the
+right state.
 
-Grundlage: der Proof of Concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudMuecke/POCMapvoteNEXT).
-Design: `docs/superpowers/specs/2026-12-14-map-vote-next-design.md`.
+Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudMuecke/POCMapvoteNEXT).
 
-## Voraussetzungen
+## Requirements
 
-- **Gameserver:** `MapRotationMode=LayerVote` in `Server.cfg`. Eine `VoteConfig.cfg` ohne Einschränkungen, die den
-  gesetzten Layern widersprechen könnten.
-- **Eine normale `LayerVoting.cfg`** auf dem Server. Sie wird beim ersten Start gesichert und ist die Standardliste.
-- **Discord-Bot** mit dem Scope `applications.commands` (zusätzlich zu `bot`) eingeladen. Ohne diesen Scope erscheint
-  `/nextvote` nicht.
-- **SquadJS** (aktueller `master`, Node ≥ 20, discord.js ≥ 14.17) mit einem `sequelize`-Connector (z. B. `sqlite`)
-  und dem `discord`-Connector. Mit älterem discord.js wären Fehlerantworten für den ganzen Kanal sichtbar.
-- **Dateizugriff:** Das Plugin schreibt auf demselben Weg, auf dem SquadJS die Logs liest: `logReaderMode` `tail`
-  (lokal), `sftp` oder `ftp` im **Server-Block** der SquadJS-Config. Die Zugangsdaten stehen nur dort, nie in den
-  Plugin-Optionen: SquadJS schickt die Plugin-Optionen regelmäßig an die SquadJS-API.
+- **Game server:** `MapRotationMode=LayerVote` in `Server.cfg`. A `VoteConfig.cfg` without restrictions that could
+  conflict with the layers you set.
+- **A normal `LayerVoting.cfg`** on the server. It is backed up on first start and serves as the default list.
+- **Discord bot** invited with the `applications.commands` scope (in addition to `bot`). Without this scope
+  `/nextvote` does not show up.
+- **SquadJS** (current `master`, Node ≥ 20, discord.js ≥ 14.17) with a `sequelize` connector (e.g. `sqlite`) and the
+  `discord` connector. With older discord.js, error replies would be visible to the whole channel.
+- **File access:** The plugin writes the same way SquadJS reads the logs: `logReaderMode` `tail` (local), `sftp` or
+  `ftp` in the **server block** of the SquadJS config. Credentials live only there, never in the plugin options:
+  SquadJS regularly sends plugin options to the SquadJS API.
 
 ## Installation
 
-`map-vote-next.js` nach `squad-server/plugins/` kopieren und in der `config.json` eintragen:
+Copy `map-vote-next.js` to `squad-server/plugins/` and add it to `config.json`:
 
 ```json
 {
@@ -39,82 +38,79 @@ Design: `docs/superpowers/specs/2026-12-14-map-vote-next-design.md`.
 }
 ```
 
-| Option | Pflicht | Standard | Bedeutung |
+| Option | Required | Default | Meaning |
 |---|---|---|---|
-| `discordClient` | ja | `discord` | Discord-Connector |
-| `database` | ja | `sqlite` | Sequelize-Connector für den Zustand (Tabelle `MapVoteNext_State`) |
-| `channelID` | ja | – | Kanal für `/nextvote` und alle Meldungen |
-| `adminRoleIDs` | ja | – | Rollen, die `/nextvote` nutzen dürfen |
-| `layerVotingPath` | ja | – | Pfad zur `LayerVoting.cfg`, wie ihn der Transport sieht: lokal bei `tail`, auf dem SFTP/FTP-Server sonst |
-| `layerSources` | nein | SquadLayerList `main` | `layers.json`-URLs; bei gleichem `rawName` gewinnt die erste Quelle (z. B. zusätzlich `…/SquadLayerList/main/mods/supermod/layers.json`) |
-| `layerCount` | nein | `6` | Anzahl der Pflichtfelder in `/nextvote set` (1–25) |
+| `discordClient` | yes | `discord` | Discord connector |
+| `database` | yes | `sqlite` | Sequelize connector for the state (table `MapVoteNext_State`) |
+| `channelID` | yes | – | Channel for `/nextvote` and all messages |
+| `adminRoleIDs` | yes | – | Roles allowed to use `/nextvote` |
+| `layerVotingPath` | yes | – | Path to `LayerVoting.cfg` as the transport sees it: local for `tail`, on the SFTP/FTP server otherwise |
+| `layerSources` | no | SquadLayerList `main` | `layers.json` URLs; on duplicate `rawName` the first source wins (e.g. add `…/SquadLayerList/main/mods/supermod/layers.json`) |
+| `layerCount` | no | `6` | Number of required fields in `/nextvote set` (1–25) |
 
-Layer-Quellen müssen im Format der SquadLayerList sein: `Maps[]` mit `rawName` und `factions[]` mit `factionId` und
-`availableOnTeams`. Einträge ohne diese Angaben überspringt das Plugin, Fraktionen ohne Teamangabe gelten für kein
-Team.
+Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `factions[]` with `factionId` and
+`availableOnTeams`. The plugin skips entries without these fields; factions without a team count for no team.
 
-## Befehle
+## Commands
 
-- `/nextvote set layer1 … layerN` – setzt die Liste für den nächsten Vote. Jedes Feld hat eine Autovervollständigung
-  aus der Layer-Quelle. Ein Eintrag ist eine Layer-ID (`Gorodok_RAAS_v1`) oder Layer-ID mit Fraktionsausschluss
-  `Layer|F1|F2` (`AlBasrah_AAS_v1|CAF|RGF` = CAF nicht für Team 1, RGF nicht für Team 2). Nach dem ersten `|`
-  schlägt die Autovervollständigung die Fraktionen für Team 1 vor, nach dem zweiten die für Team 2. Ungültige
-  Einträge werden alle auf einmal gemeldet, dann wird nichts gesetzt. Ein erneutes `set` ersetzt die Liste.
-- `/nextvote status` – Phase, aktive Liste, Sicherung, letzter Abgleich.
-- `/nextvote reset` – verwirft die Liste und setzt die Standardliste zurück. Geht auch während des Votes.
+- `/nextvote set layer1 … layerN` – sets the list for the next vote. Every field autocompletes from the layer
+  source. An entry is a layer ID (`Gorodok_RAAS_v1`) or a layer ID with faction exclusion `Layer|F1|F2`
+  (`AlBasrah_AAS_v1|CAF|RGF` = CAF not for team 1, RGF not for team 2). After the first `|` autocomplete suggests
+  team 1 factions, after the second team 2 factions. Invalid entries are all reported at once, and nothing is set.
+  Running `set` again replaces the list.
+- `/nextvote status` – phase, active list, backup, last sync.
+- `/nextvote reset` – discards the list and restores the default list. Works during the vote too.
 
-Fehler sieht nur der Aufrufer. Erfolgsmeldungen und Status sieht der ganze Kanal.
+Errors are visible only to the caller. Success messages and status are visible to the whole channel.
 
-## Verhalten
+## Behaviour
 
-- **Eine Liste gilt für genau einen Vote.** Danach (beim Start der nächsten Runde) schreibt das Plugin die gesicherte
-  `LayerVoting.cfg` byte-genau zurück.
-- **Sicherung:** Jede `LayerVoting.cfg`, die das Plugin liest und die nicht von ihm stammt, wird zur neuen Sicherung,
-  also beim ersten Start und direkt vor jedem `set`. Vom Plugin geschriebene Dateien beginnen mit der Zeile
-  `// MapVoteNext: written by SquadJS plugin, restored after the next vote`. Eine leere Datei oder eine
-  abgeschnittene Kopie (abgebrochener Schreibvorgang) wird nie zur Sicherung, sondern neu geschrieben.
-- **Jeder Schreibvorgang wird geprüft:** Das Plugin liest die Datei danach zurück und vergleicht sie. Bei SFTP kann
-  das Hochladen „erfolgreich“ enden, obwohl der Server mittendrin abgelehnt hat (Quota, volle Platte). Weicht die
-  Datei ab, schreibt das Plugin die vorherige Fassung zurück, schickt keinen Reload und versucht es alle 60 s erneut.
-- **Ändert der Betreiber die Datei von Hand, während eine Liste aktiv ist,** wird seine Fassung zur Sicherung. Nach
-  dem Vote kommt also sein neuester Stand zurück.
-- **Ohne aktive Liste fasst das Plugin die Datei nicht an.**
-- **Sperre:** Zwischen Rundenende und dem Start der nächsten Runde läuft der Vote, `set` ist dann gesperrt. Die
-  Sperre fällt spätestens 10 Minuten nach Rundenende von selbst. Hat SquadJS den Rundenstart verpasst, die nächste
-  Runde läuft aber schon, kommt dann die Standardliste zurück.
-- **Datenbank beim Start nicht lesbar:** Das Plugin meldet das im Kanal, sperrt `set` und `reset` und versucht es
-  alle 60 s erneut. So überschreibt es nie die gespeicherte Sicherung mit einem leeren Zustand.
-- **Liste nicht angekommen:** Konnte die Datei bis zum Rundenende nicht geschrieben oder neu geladen werden (SFTP/RCON
-  weg), versucht das Plugin es alle 60 s erneut. Klappt es bis Rundenende nicht, wird die Liste gelöscht und der
-  Setzer im Kanal erwähnt.
-- **Rundenwechsel ohne Vote** (Gameserver-Neustart, Mapwechsel durch einen Admin): Die Liste gehört zu einer Runde,
-  die es nicht mehr gibt. Sie wird verworfen, die Standardliste kommt zurück, der Setzer wird erwähnt.
-- **Neustart von SquadJS:** In derselben Runde setzt das Plugin die Liste wieder. Ist inzwischen eine neue Runde
-  gestartet, kommt die Standardliste zurück. Die Runde erkennt das Plugin an der Match-Startzeit (5 Minuten
-  Toleranz); ist sie unbekannt, gilt eine Liste nach 2,5 Stunden als veraltet.
-- **Warnung:** Hat ein Admin den nächsten Layer fest gesetzt, findet der Vote womöglich nicht statt. `set` und
-  `status` weisen darauf hin.
+- **A list applies to exactly one vote.** Afterwards (when the next round starts) the plugin writes the backed-up
+  `LayerVoting.cfg` back byte for byte.
+- **Backup:** Every `LayerVoting.cfg` the plugin reads that it did not write becomes the new backup, i.e. on first
+  start and right before every `set`. Files written by the plugin start with the line
+  `// MapVoteNext: written by SquadJS plugin, restored after the next vote`. An empty file or a truncated copy
+  (aborted write) never becomes the backup; it gets rewritten.
+- **Every write is verified:** The plugin reads the file back and compares it. With SFTP an upload can end
+  "successfully" even though the server rejected it halfway (quota, full disk). If the file differs, the plugin
+  writes back the previous version, sends no reload and retries every 60 s.
+- **If the operator edits the file by hand while a list is active,** their version becomes the backup. So after the
+  vote their latest version comes back.
+- **Without an active list the plugin does not touch the file.**
+- **Lock:** Between round end and the start of the next round the vote runs, and `set` is locked. The lock lifts by
+  itself at most 10 minutes after round end. If SquadJS missed the round start but the next round is already
+  running, the default list comes back then.
+- **Database unreadable on start:** The plugin reports this in the channel, locks `set` and `reset` and retries
+  every 60 s. That way it never overwrites the stored backup with an empty state.
+- **List not applied:** If the file could not be written or reloaded before round end (SFTP/RCON down), the plugin
+  retries every 60 s. If it still fails by round end, the list is dropped and the admin who set it is mentioned in
+  the channel.
+- **Round change without a vote** (game server restart, map change by an admin): The list belongs to a round that no
+  longer exists. It is discarded, the default list comes back, and the admin who set it is mentioned.
+- **SquadJS restart:** Within the same round the plugin re-applies the list. If a new round has started in the
+  meantime, the default list comes back. The plugin recognises the round by the match start time (5 minutes
+  tolerance); if that is unknown, a list counts as stale after 2.5 hours.
+- **Warning:** If an admin has fixed the next layer, the vote may not happen. `set` and `status` point this out.
 
-## Mehrere Server
+## Multiple servers
 
-Jeder Squad-Server bekommt seinen eigenen Kanal und seine eigene `channelID`. Teilen sich mehrere
-SquadJS-Instanzen einen Bot, antwortet nur die Instanz, deren Kanal passt. `layerCount` muss dann auf allen
-Instanzen gleich sein, sonst gewinnt die zuletzt registrierte Form des Befehls. Der Zustand liegt pro
-Server-`id` getrennt, auch in einer gemeinsamen Datenbank.
+Each Squad server gets its own channel and its own `channelID`. If several SquadJS instances share one bot, only the
+instance whose channel matches replies. `layerCount` must then be the same on all instances, otherwise the last
+registered form of the command wins. State is kept separately per server `id`, even in a shared database.
 
-## Prüfschritte auf einem Testserver
+## Test-server checklist
 
-Diese Punkte kann nur ein echter Server beantworten:
+Only a real server can answer these:
 
-1. Liest `AdminReloadServerConfig` die `LayerVoting.cfg` mitten in der Runde neu ein, und nutzt der Vote am
-   Rundenende sie? (Laut PoC: ja.)
-2. Wie viele Optionen zeigt der Vote, und zieht Squad bei längeren Listen eine Auswahl? → `layerCount` anpassen.
-3. Gibt es außer `Layer|F1|F2` weitere Ausschlussformen? Das Plugin lässt nur diese zu.
-4. Löst ein Mapwechsel per `AdminChangeLayer` ein Rundenende (`ROUND_ENDED`) aus? Dann gilt die Liste als
-   verbraucht statt verworfen.
-5. Liegt der Vote nach dem Rundenende (Endbildschirm, nach `TimeBeforeVote`)? Davon hängt die Sperre ab.
-6. Beginnt die Spielzeit aus `ShowServerInfo` (SquadJS `matchStartTime`) mit jedem Match neu, beim Laden der Map?
-   Davon hängt die Rundenerkennung ab.
+1. Does `AdminReloadServerConfig` re-read `LayerVoting.cfg` mid-round, and does the vote at round end use it?
+   (According to the PoC: yes.)
+2. How many options does the vote show, and does Squad pick a subset from longer lists? → adjust `layerCount`.
+3. Are there exclusion forms other than `Layer|F1|F2`? The plugin only accepts this one.
+4. Does a map change via `AdminChangeLayer` trigger a round end (`ROUND_ENDED`)? Then the list counts as used
+   instead of discarded.
+5. Does the vote happen after round end (end screen, after `TimeBeforeVote`)? The lock depends on this.
+6. Does the play time from `ShowServerInfo` (SquadJS `matchStartTime`) restart with every match, when the map loads?
+   Round detection depends on this.
 
 ## Test
 
@@ -122,5 +118,5 @@ Diese Punkte kann nur ein echter Server beantworten:
 node --test test/map-vote-next.test.mjs
 ```
 
-Der Test braucht keine SquadJS-Installation. Er lädt das Plugin mit Platzhaltern für SquadJS, Discord, Datenbank und
-RCON und prüft Eingaben, Dateiinhalt, Rundenwechsel, Neustart und den Discord-Befehl.
+The test needs no SquadJS installation. It loads the plugin with stand-ins for SquadJS, Discord, database and RCON
+and checks input, file content, round changes, restart and the Discord command.

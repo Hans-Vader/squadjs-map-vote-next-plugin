@@ -188,7 +188,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   constructor(server, options, connectors) {
     super(server, options, connectors);
-    // ponytail: one JSON row per server; no history needed (spec 5.5)
+    // ponytail: one JSON row per server; no history needed
     this.model = this.options.database.define(
       'MapVoteNext_State',
       { server: { type: DataTypes.INTEGER, primaryKey: true }, data: { type: DataTypes.TEXT } },
@@ -244,7 +244,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.lockTimer = null;
   }
 
-  // ---- layer source (spec 6.2) ----
+  // ---- layer source ----
 
   async loadLayers() {
     this.layersTriedAt = Date.now();
@@ -269,7 +269,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (this.layers.size === 0 && Date.now() - this.layersTriedAt > 60e3) await this.loadLayers();
   }
 
-  // ---- Discord (spec 6.3) ----
+  // ---- Discord ----
 
   async registerCommand() {
     if (!this.channel) throw new Error(`channel ${this.options.channelID} not found`);
@@ -357,7 +357,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   async applySet(entries, interaction) {
     if (this.locked()) return LOCKED_TEXT;
     if (!this.state.list || this.state.list.done) {
-      // take the server's current list as backup right before we overwrite it (spec 5.2)
+      // take the server's current list as backup right before we overwrite it
       const current = await this.readFile().catch(() => null);
       if (current && !isMarked(current)) this.takeBackup(current);
     }
@@ -379,7 +379,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       roundEndedAt: null
     };
     try {
-      await this.save(); // DB first, then file (spec 5.9)
+      await this.save(); // DB first, then file
     } catch (err) {
       this.state.list = previous;
       return `❌ Speichern fehlgeschlagen (${err.message}), nichts gesetzt.`;
@@ -575,7 +575,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.verbose(2, `${RELOAD}: ${response}`);
   }
 
-  // ---- backup and sync (spec 5.2, 5.3) ----
+  // ---- backup and sync ----
 
   backupBuf() {
     return this.state.backup ? Buffer.from(this.state.backup.b64, 'base64') : null;
@@ -606,7 +606,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const list = this.state.list;
     if (!list) return;
     if (list.done) {
-      await this.restoreFile(); // file first, then DB (spec 5.9)
+      await this.restoreFile(); // file first, then DB
       this.state.list = null;
       await this.saveSafe();
       return;
@@ -669,7 +669,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
   }
 
-  // ---- round change safety net (spec 5.4, 5.8, 5.9) ----
+  // ---- round change safety net ----
 
   async discard(reason) {
     const list = this.state.list;
