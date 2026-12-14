@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { Readable, Writable } from 'node:stream';
 
 import Sequelize from 'sequelize';
-import { Events } from 'discord.js';
+import { Events, MessageFlags } from 'discord.js';
 
 import DiscordBasePlugin from './discord-base-plugin.js';
 
@@ -25,6 +25,18 @@ const FIXED_WARNING =
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const listText = (entries) => entries.map((e) => `\`${e}\``).join(', ');
+const RESTORE_PENDING = '⚠️ Die Standardliste konnte noch nicht zurückgesetzt werden, neuer Versuch alle 60 s.';
+
+// Discord rejects messages over 2000 characters.
+function clipLines(lines, max = 2000) {
+  let text = '';
+  for (const [i, line] of lines.entries()) {
+    const more = `\n… und ${lines.length - i} weitere`;
+    if (text.length + line.length + 1 + more.length > max) return text + more;
+    text += (i ? '\n' : '') + line;
+  }
+  return text;
+}
 
 // sources: one array of layers.json `Maps` entries per source, in priority order.
 export function buildLayerIndex(sources) {
@@ -53,7 +65,7 @@ export function validateEntries(raw, index) {
   const errors = [];
   const seen = new Set();
   for (const input of raw) {
-    const parts = input.trim().split('|');
+    const parts = input.split('|').map((part) => part.trim());
     if (parts.length !== 1 && parts.length !== 3) {
       errors.push(`${input}: Format ist Layer oder Layer|FraktionTeam1|FraktionTeam2`);
       continue;
@@ -68,7 +80,8 @@ export function validateEntries(raw, index) {
       const f1 = findFaction(layer, 1, parts[1]);
       const f2 = findFaction(layer, 2, parts[2]);
       if (!f1 || !f2) {
-        errors.push(`${input}: ${!f1 ? `${parts[1]} gibt es auf Team 1` : `${parts[2]} gibt es auf Team 2`} nicht (Team 1: ${layer.teams[1].join(', ')}; Team 2: ${layer.teams[2].join(', ')})`);
+        const [team, id] = !f1 ? [1, parts[1]] : [2, parts[2]];
+        errors.push(`${input}: ${id} gibt es auf Team ${team} nicht (Team ${team}: ${layer.teams[team].join(', ')})`);
         continue;
       }
       entry = `${entry}|${f1}|${f2}`;
@@ -93,12 +106,13 @@ export function isMarked(buf) {
 }
 
 export function sameRound(list, matchStartTime, now = Date.now()) {
-  if (list.matchStart && matchStartTime) return Math.abs(matchStartTime.getTime() - list.matchStart) <= ROUND_TOLERANCE;
+  const start = matchStartTime?.getTime(); // Invalid Date (no PLAYTIME) counts as unknown
+  if (list.matchStart && Number.isFinite(start)) return Math.abs(start - list.matchStart) <= ROUND_TOLERANCE;
   return now - list.setAt <= STALE_AFTER;
 }
 
 export function suggest(value, index) {
-  const parts = String(value ?? '').split('|');
+  const parts = String(value ?? '').split('|').map((part) => part.trim());
   const typed = parts.pop().toLowerCase();
   if (parts.length === 0) {
     const out = [];
@@ -178,8 +192,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.model = this.options.database.define(
       'MapVoteNext_State',
       { server: { type: DataTypes.INTEGER, primaryKey: true }, data: { type: DataTypes.TEXT } },
-      { timestamps: false }
+      { tableName: 'MapVoteNext_State', timestamps: false }
     );
+    this.serverKey = this.server.options.id ?? 0;
+    if (this.server.options.id == null) this.verbose(1, 'Server block has no "id", storing state under 0.');
     this.state = { backup: null, list: null };
     this.layers = new Map();
     this.queue = Promise.resolve();
@@ -297,12 +313,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
       }
       if (!interaction.isChatInputCommand()) return;
       if (!this.isAdmin(interaction.member)) {
-        await interaction.reply({ content: '⛔ Keine Berechtigung für /nextvote.', ephemeral: true });
+        await interaction.reply({ content: '⛔ Keine Berechtigung für /nextvote.', flags: MessageFlags.Ephemeral });
         return;
       }
       const sub = interaction.options.getSubcommand();
       if (!this.loaded && sub !== 'status') {
-        await interaction.reply({ content: NOT_LOADED_TEXT, ephemeral: true });
+        await interaction.reply({ content: NOT_LOADED_TEXT, flags: MessageFlags.Ephemeral });
         return;
       }
       if (sub === 'set') await this.cmdSet(interaction);
@@ -315,10 +331,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async cmdSet(interaction) {
     if (this.locked()) {
-      await interaction.reply({ content: LOCKED_TEXT, ephemeral: true });
+      await interaction.reply({ content: LOCKED_TEXT, flags: MessageFlags.Ephemeral });
       return;
     }
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await this.ensureLayers();
     if (this.layers.size === 0) {
       await interaction.editReply('⚠️ Layer-Quelle nicht erreichbar, nichts gesetzt. Bitte in einer Minute erneut versuchen.');
@@ -331,7 +347,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
     const { entries, errors } = validateEntries(raw, this.layers);
     if (errors.length || !entries.length) {
-      await interaction.editReply(`❌ Nichts gesetzt:\n${errors.map((e) => `• ${e}`).join('\n') || '• keine Layer angegeben'}`);
+      await interaction.editReply(clipLines(['❌ Nichts gesetzt:', ...(errors.length ? errors.map((e) => `• ${e}`) : ['• keine Layer angegeben'])]));
       return;
     }
     await interaction.editReply(await this.enqueue(() => this.applySet(entries, interaction)));
@@ -358,7 +374,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       setterId: interaction.user.id,
       setterName,
       setAt: Date.now(),
-      matchStart: this.server.matchStartTime?.getTime() ?? null,
+      matchStart: Number.isFinite(this.server.matchStartTime?.getTime()) ? this.server.matchStartTime.getTime() : null,
       applied: false,
       roundEndedAt: null
     };
@@ -404,11 +420,11 @@ export default class MapVoteNext extends DiscordBasePlugin {
       lines.push(`**Letzter Abgleich:** ${this.lastSync.ok ? 'ok' : `fehlgeschlagen (${this.lastSync.error})`}, ${ts(this.lastSync.at)}`);
     }
     if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
-    await interaction.reply({ content: lines.join('\n') });
+    await interaction.reply({ content: clipLines(lines) });
   }
 
   async cmdReset(interaction) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const error = await this.enqueue(async () => {
       const list = this.state.list;
       if (list) {
@@ -454,13 +470,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   async loadState() {
-    const row = await this.db(() => this.model.findByPk(this.server.options.id));
+    const row = await this.db(() => this.model.findByPk(this.serverKey));
     if (row?.data) this.state = { backup: null, list: null, ...JSON.parse(row.data) };
   }
 
   async save() {
     const data = JSON.stringify(this.state);
-    await this.db(() => this.model.upsert({ server: this.server.options.id, data }));
+    await this.db(() => this.model.upsert({ server: this.serverKey, data }));
   }
 
   async saveSafe() {
@@ -473,7 +489,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async notify(text) {
     try {
-      await this.sendDiscordMessage(text);
+      await this.sendDiscordMessage(clipLines(text.split('\n')));
     } catch (err) {
       this.verbose(1, `Discord message failed: ${err.message}`);
     }
@@ -491,7 +507,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       const { default: SftpClient } = await import('ssh2-sftp-client');
       const client = new SftpClient();
       try {
-        await client.connect(this.server.options.sftp);
+        await client.connect({ keepaliveInterval: 10e3, ...this.server.options.sftp }); // drop dead links, then retry
         return await ops.sftp(client);
       } finally {
         try {
@@ -645,11 +661,11 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const list = this.state.list;
     list.done = true;
     await this.saveSafe();
+    const restored = await this.runSync();
     await this.notify(
       `<@${list.setterId}> Deine Liste für den nächsten Vote (${listText(list.entries)}) wurde verworfen: ${reason}. ` +
-        'Die Standardliste ist wieder aktiv. Bitte bei Bedarf neu setzen.'
+        `${restored ? 'Die Standardliste ist wieder aktiv.' : RESTORE_PENDING} Bitte bei Bedarf neu setzen.`
     );
-    await this.runSync();
   }
 
   armLock(roundEndedAt) {
@@ -712,13 +728,19 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
     list.done = true;
     await this.saveSafe();
-    await this.notify(
-      list.applied
-        ? '🗳️ Vote gelaufen, Standardliste wieder aktiv. Die nächste Liste kann gesetzt werden.'
-        : `<@${list.setterId}> Deine Liste (${listText(list.entries)}) ist nicht beim Server angekommen, ` +
-            'der Vote lief mit der Standardliste. Bitte neu setzen.'
-    );
-    await this.runSync();
+    const restored = await this.runSync();
+    if (list.applied) {
+      await this.notify(
+        restored
+          ? '🗳️ Vote gelaufen, Standardliste wieder aktiv. Die nächste Liste kann gesetzt werden.'
+          : `🗳️ Vote gelaufen. ${RESTORE_PENDING}`
+      );
+    } else {
+      await this.notify(
+        `<@${list.setterId}> Deine Liste (${listText(list.entries)}) ist nicht beim Server angekommen, ` +
+          `der Vote lief mit der Standardliste. Bitte neu setzen.${restored ? '' : ` ${RESTORE_PENDING}`}`
+      );
+    }
   }
 
   async recover() {

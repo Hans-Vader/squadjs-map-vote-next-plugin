@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mvn-'));
+process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
 const put = (rel, text) => {
   fs.mkdirSync(path.dirname(path.join(TMP, rel)), { recursive: true });
   fs.writeFileSync(path.join(TMP, rel), text);
@@ -18,7 +19,28 @@ put('package.json', '{"type":"module"}');
 put('node_modules/sequelize/package.json', '{"name":"sequelize","type":"module","main":"index.js"}');
 put('node_modules/sequelize/index.js', "export default { DataTypes: { INTEGER: 'INTEGER', TEXT: 'TEXT' } };");
 put('node_modules/discord.js/package.json', '{"name":"discord.js","type":"module","main":"index.js"}');
-put('node_modules/discord.js/index.js', "export const Events = { ClientReady: 'ready', InteractionCreate: 'interactionCreate' };");
+put('node_modules/discord.js/index.js', "export const Events = { ClientReady: 'ready', InteractionCreate: 'interactionCreate' }; export const MessageFlags = { Ephemeral: 64 };");
+// In-memory stand-ins for the SFTP/FTP libraries; `files` maps remote path → Buffer.
+put('node_modules/ssh2-sftp-client/package.json', '{"name":"ssh2-sftp-client","type":"module","main":"index.js"}');
+put('node_modules/ssh2-sftp-client/index.js', `export const files = new Map(); export const calls = [];
+export default class SftpClient {
+  async connect(cfg) { calls.push(cfg); }
+  async exists(p) { return files.has(p) ? '-' : false; }
+  async get(p) { return Buffer.from(files.get(p)); }
+  async put(buf, p) { files.set(p, Buffer.from(buf)); }
+  async end() {}
+}`);
+put('node_modules/basic-ftp/package.json', '{"name":"basic-ftp","type":"module","main":"index.js"}');
+put('node_modules/basic-ftp/index.js', `export const files = new Map();
+export class Client {
+  async access() {}
+  async downloadTo(stream, p) {
+    if (!files.has(p)) throw Object.assign(new Error('550 No such file'), { code: 550 });
+    await new Promise((resolve, reject) => stream.end(files.get(p), (err) => (err ? reject(err) : resolve())));
+  }
+  async uploadFrom(readable, p) { const chunks = []; for await (const c of readable) chunks.push(Buffer.from(c)); files.set(p, Buffer.concat(chunks)); }
+  close() {}
+}`);
 put(
   'plugins/discord-base-plugin.js',
   `export default class DiscordBasePlugin {
@@ -35,6 +57,8 @@ put(
 );
 fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map-vote-next.js'));
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
+const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
+const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
 const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggest } = mod;
 
 const LAYERS = {
@@ -115,9 +139,10 @@ test('plugin contract', () => {
 const T0 = Date.now() - 20 * 60e3;
 const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
 
-async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, layerCount = 2, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, extra = {} } = {}) {
+async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, layerCount = 2, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, extra = {}, mode = 'tail', serverId = 1, sftp = {} } = {}) {
   filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
-  if (file !== null) fs.writeFileSync(filePath, file); // file: null → keine Datei anlegen
+  const store = { sftp: sftpStub.files, ftp: ftpStub.files }[mode]; // remote file systems; tail = local disk
+  if (file !== null) (store ? store.set(filePath, Buffer.from(file)) : fs.writeFileSync(filePath, file)); // file: null → keine Datei
   globalThis.fetch = async () => {
     if (fetchFails) throw new Error('offline');
     return { ok: true, json: async () => layersJson };
@@ -131,7 +156,7 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
     }
   };
   const server = Object.assign(new EventEmitter(), {
-    options: { id: 1, logReaderMode: 'tail' },
+    options: { id: serverId, logReaderMode: mode, sftp: { host: 'h', username: 'u', password: 'p', ...sftp }, ftp: { host: 'h', user: 'u', password: 'p' } },
     matchStartTime: new Date(T0),
     nextLayerToBeVoted: true,
     rcon,
@@ -142,7 +167,7 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
     failNext: dbFailNext,
     findFails,
     failMsg: 'SQLITE_BUSY: database is locked',
-    define: () => ({
+    define: (name, attrs, opts) => ((db.defined = { name, attrs, opts }), {
       sync: async () => {},
       findByPk: async (id) => {
         if (db.findFails-- > 0) throw new Error('connection lost');
@@ -168,7 +193,8 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   );
   await plugin.prepareToMount();
   await plugin.mount();
-  return { plugin, server, client, channel, rcon, db, rows, filePath, file: () => fs.readFileSync(filePath, 'utf8'), row: () => JSON.parse(rows.get(1)) };
+  const file_ = () => (store ? store.get(filePath).toString() : fs.readFileSync(filePath, 'utf8'));
+  return { plugin, server, client, channel, rcon, db, rows, filePath, file: file_, row: () => JSON.parse(rows.get(1)) };
 }
 const backupOf = (text) => ({ b64: Buffer.from(text).toString('base64'), at: Date.now() });
 const listOf = (over = {}) => ({ entries: ['AlBasrah_AAS_v1'], setterId: 'u1', setterName: 'Admin', setAt: Date.now(), matchStart: T0, applied: false, roundEndedAt: null, ...over });
@@ -322,7 +348,7 @@ test('set happy path', async (t) => {
   assert.equal(env.row().list.setterId, 'u1');
   assert.equal(env.row().list.applied, true);
   assert.equal(env.row().list.matchStart, T0);
-  assert.deepEqual(i.log[0], { type: 'defer', payload: { ephemeral: true } });
+  assert.deepEqual(i.log[0], { type: 'defer', payload: { flags: 64 } });
   assert.ok(env.channel.sent.at(-1).includes('AlBasrah_AAS_v1|USA|MEA'));
 });
 
@@ -372,7 +398,7 @@ test('status and reset during the lock', async (t) => {
   const s = interaction('status');
   await env.plugin.onInteraction(s);
   assert.equal(s.log[0].type, 'reply');
-  assert.ok(!s.log[0].payload.ephemeral);
+  assert.ok(!s.log[0].payload.flags);
   assert.match(text(s), /Gorodok_RAAS_v1/);
   assert.match(text(s), /Sicherung/);
   await env.plugin.onRoundEnded();
@@ -482,4 +508,77 @@ test('missed NEW_GAME: list is restored once the next match runs', async (t) => 
   assert.equal(env.row().list, null);
   await env.plugin.unmount();
   assert.equal(env.plugin.lockTimer, null);
+});
+
+// ---- review minors ----
+
+test('entries and autocomplete tolerate spaces around |', () => {
+  assert.deepEqual(validateEntries(['AlBasrah_AAS_v1 | usa | mea'], IDX).entries, ['AlBasrah_AAS_v1|USA|MEA']);
+  assert.deepEqual(suggest('Gorodok_RAAS_v1 | ', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF']);
+});
+
+test('an invalid match start time falls back to the age rule', () => {
+  assert.equal(sameRound({ matchStart: T0, setAt: Date.now() }, new Date(NaN)), true);
+});
+
+test('wrong faction error names only the affected team', () => {
+  const [error] = validateEntries(['Gorodok_RAAS_v1|RGF|CAF'], IDX).errors;
+  assert.match(error, /Team 1: CAF/);
+  assert.doesNotMatch(error, /Team 2/);
+});
+
+test('error reply stays within 2000 characters', async (t) => {
+  const env = await makeEnv({ layerCount: 25 });
+  t.after(() => env.plugin.unmount());
+  const values = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`layer${i + 1}`, `Nope_${i}_${'x'.repeat(90)}`]));
+  const i = interaction('set', values);
+  await env.plugin.onInteraction(i);
+  assert.ok(text(i).length <= 2000, `length ${text(i).length}`);
+  assert.match(text(i), /weitere/);
+});
+
+test('round-change messages report a failed restore instead of success', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  env.rcon.failNext = 1;
+  await env.plugin.onNewGame();
+  assert.ok(!env.channel.sent.some((m) => m.includes('Standardliste wieder aktiv')));
+  assert.match(env.channel.sent.at(-1), /noch nicht zurückgesetzt/);
+});
+
+test('state table name is fixed', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.db.defined.opts.tableName, 'MapVoteNext_State');
+});
+
+test('missing server id uses key 0', async (t) => {
+  const env = await makeEnv({ serverId: null }); // undefined would trigger makeEnv's default
+  t.after(() => env.plugin.unmount());
+  assert.deepEqual([...env.rows.keys()], [0]);
+});
+
+for (const mode of ['sftp', 'ftp']) {
+  test(`${mode}: backup at start, set writes, missing file is not an error`, async (t) => {
+    const env = await makeEnv({ mode });
+    t.after(() => env.plugin.unmount());
+    assert.equal(backupText(env), ORIGINAL);
+    await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }));
+    assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n`);
+    const missing = await makeEnv({ mode, file: null });
+    t.after(() => missing.plugin.unmount());
+    assert.equal(missing.rows.size, 0);
+    assert.ok(missing.channel.sent.some((m) => m.includes('fehlt')));
+  });
+}
+
+test('sftp keepalive is on, config values win', async (t) => {
+  const env = await makeEnv({ mode: 'sftp' });
+  t.after(() => env.plugin.unmount());
+  assert.equal(sftpStub.calls.at(-1).keepaliveInterval, 10000);
+  assert.equal(sftpStub.calls.at(-1).host, 'h');
+  const own = await makeEnv({ mode: 'sftp', sftp: { keepaliveInterval: 5000 } });
+  t.after(() => own.plugin.unmount());
+  assert.equal(sftpStub.calls.at(-1).keepaliveInterval, 5000);
 });

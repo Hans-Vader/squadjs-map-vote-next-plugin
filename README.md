@@ -15,8 +15,8 @@ Design: `docs/superpowers/specs/2026-12-14-map-vote-next-design.md`.
 - **Eine normale `LayerVoting.cfg`** auf dem Server. Sie wird beim ersten Start gesichert und ist die Standardliste.
 - **Discord-Bot** mit dem Scope `applications.commands` (zusätzlich zu `bot`) eingeladen. Ohne diesen Scope erscheint
   `/nextvote` nicht.
-- **SquadJS** (aktueller `master`, Node ≥ 20) mit einem `sequelize`-Connector (z. B. `sqlite`) und dem
-  `discord`-Connector.
+- **SquadJS** (aktueller `master`, Node ≥ 20, discord.js ≥ 14.17) mit einem `sequelize`-Connector (z. B. `sqlite`)
+  und dem `discord`-Connector. Mit älterem discord.js wären Fehlerantworten für den ganzen Kanal sichtbar.
 - **Dateizugriff:** Das Plugin schreibt auf demselben Weg, auf dem SquadJS die Logs liest: `logReaderMode` `tail`
   (lokal), `sftp` oder `ftp` im **Server-Block** der SquadJS-Config. Die Zugangsdaten stehen nur dort, nie in den
   Plugin-Optionen: SquadJS schickt die Plugin-Optionen regelmäßig an die SquadJS-API.
@@ -46,8 +46,12 @@ Design: `docs/superpowers/specs/2026-12-14-map-vote-next-design.md`.
 | `channelID` | ja | – | Kanal für `/nextvote` und alle Meldungen |
 | `adminRoleIDs` | ja | – | Rollen, die `/nextvote` nutzen dürfen |
 | `layerVotingPath` | ja | – | Pfad zur `LayerVoting.cfg`, wie ihn der Transport sieht: lokal bei `tail`, auf dem SFTP/FTP-Server sonst |
-| `layerSources` | nein | SquadLayerList `main` | `layers.json`-URLs; bei gleichem `rawName` gewinnt die erste Quelle (z. B. zusätzlich eine Mod-Quelle) |
+| `layerSources` | nein | SquadLayerList `main` | `layers.json`-URLs; bei gleichem `rawName` gewinnt die erste Quelle (z. B. zusätzlich `…/SquadLayerList/main/mods/supermod/layers.json`) |
 | `layerCount` | nein | `6` | Anzahl der Pflichtfelder in `/nextvote set` (1–25) |
+
+Layer-Quellen müssen im Format der SquadLayerList sein: `Maps[]` mit `rawName` und `factions[]` mit `factionId` und
+`availableOnTeams`. Einträge ohne diese Angaben überspringt das Plugin, Fraktionen ohne Teamangabe gelten für kein
+Team.
 
 ## Befehle
 
