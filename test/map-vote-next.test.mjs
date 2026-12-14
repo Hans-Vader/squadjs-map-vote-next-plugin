@@ -22,12 +22,13 @@ put('node_modules/discord.js/package.json', '{"name":"discord.js","type":"module
 put('node_modules/discord.js/index.js', "export const Events = { ClientReady: 'ready', InteractionCreate: 'interactionCreate' }; export const MessageFlags = { Ephemeral: 64 };");
 // In-memory stand-ins for the SFTP/FTP libraries; `files` maps remote path → Buffer.
 put('node_modules/ssh2-sftp-client/package.json', '{"name":"ssh2-sftp-client","type":"module","main":"index.js"}');
-put('node_modules/ssh2-sftp-client/index.js', `export const files = new Map(); export const calls = [];
+put('node_modules/ssh2-sftp-client/index.js', `export const files = new Map(); export const calls = []; export const faults = { shortPut: 0 };
 export default class SftpClient {
   async connect(cfg) { calls.push(cfg); }
   async exists(p) { return files.has(p) ? '-' : false; }
   async get(p) { return Buffer.from(files.get(p)); }
-  async put(buf, p) { files.set(p, Buffer.from(buf)); }
+  // shortPut: like ssh2 1.17 on a rejected write, put() resolves although only part of the data arrived.
+  async put(buf, p) { files.set(p, Buffer.from(faults.shortPut-- > 0 ? buf.subarray(0, buf.length >> 1) : buf)); }
   async end() {}
 }`);
 put('node_modules/basic-ftp/package.json', '{"name":"basic-ftp","type":"module","main":"index.js"}');
@@ -572,6 +573,31 @@ for (const mode of ['sftp', 'ftp']) {
     assert.ok(missing.channel.sent.some((m) => m.includes('fehlt')));
   });
 }
+
+test('sftp: a write that silently came out short is undone and not reloaded', async (t) => {
+  const env = await makeEnv({ mode: 'sftp' });
+  t.after(() => env.plugin.unmount());
+  sftpStub.faults.shortPut = 1;
+  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1' }));
+  assert.equal(env.file(), ORIGINAL);
+  assert.deepEqual(env.rcon.calls, []);
+  assert.equal(env.plugin.lastSync.ok, false);
+  assert.ok(env.channel.sent.some((m) => m.includes('fehlgeschlagen')));
+});
+
+test('sftp: a silently short restore is not reloaded and the retry repairs it', async (t) => {
+  const env = await makeEnv({ mode: 'sftp', state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  const reloads = env.rcon.calls.length;
+  sftpStub.faults.shortPut = 1;
+  await env.plugin.onNewGame();
+  assert.equal(env.rcon.calls.length, reloads);
+  assert.match(env.channel.sent.at(-1), /noch nicht zurückgesetzt/);
+  assert.equal(await env.plugin.runSync(), true);
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.rcon.calls.length, reloads + 1);
+});
 
 test('sftp keepalive is on, config values win', async (t) => {
   const env = await makeEnv({ mode: 'sftp' });

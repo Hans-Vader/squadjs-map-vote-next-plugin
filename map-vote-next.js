@@ -556,13 +556,18 @@ export default class MapVoteNext extends DiscordBasePlugin {
     });
   }
 
-  writeFile(buf) {
+  // Reads the file back: SFTP put() resolves although the server rejected the write (ssh2 1.17 drops the error).
+  async writeFile(buf) {
     const file = this.options.layerVotingPath;
-    return this.transport({
+    await this.transport({
       sftp: (c) => c.put(buf, file),
       ftp: (c) => c.uploadFrom(Readable.from([buf]), file),
       fs: () => fs.promises.writeFile(file, buf)
     });
+    const written = await this.readFile();
+    if (!written || !written.equals(buf)) {
+      throw new Error(`LayerVoting.cfg nicht vollständig geschrieben (${written?.length ?? 0} von ${buf.length} Bytes)`);
+    }
   }
 
   async reload() {
@@ -611,7 +616,16 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (current && !isMarked(current)) this.takeBackup(current);
     const wanted = renderList(list.entries, this.backupBuf());
     const write = !current || !current.equals(wanted);
-    if (write) await this.writeFile(wanted);
+    if (write) {
+      try {
+        await this.writeFile(wanted);
+      } catch (err) {
+        // Put the previous file back so the server never votes on a half-written list; no reload either way.
+        const previous = current && !this.looksTruncated(current) ? current : this.backupBuf();
+        if (previous) await this.writeFile(previous).catch(() => {});
+        throw err;
+      }
+    }
     if (write || !list.applied) {
       await this.reload();
       list.applied = true;

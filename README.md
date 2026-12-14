@@ -73,6 +73,9 @@ Fehler sieht nur der Aufrufer. Erfolgsmeldungen und Status sieht der ganze Kanal
   also beim ersten Start und direkt vor jedem `set`. Vom Plugin geschriebene Dateien beginnen mit der Zeile
   `// MapVoteNext: written by SquadJS plugin, restored after the next vote`. Eine leere Datei oder eine
   abgeschnittene Kopie (abgebrochener Schreibvorgang) wird nie zur Sicherung, sondern neu geschrieben.
+- **Jeder Schreibvorgang wird geprüft:** Das Plugin liest die Datei danach zurück und vergleicht sie. Bei SFTP kann
+  das Hochladen „erfolgreich“ enden, obwohl der Server mittendrin abgelehnt hat (Quota, volle Platte). Weicht die
+  Datei ab, schreibt das Plugin die vorherige Fassung zurück, schickt keinen Reload und versucht es alle 60 s erneut.
 - **Ändert der Betreiber die Datei von Hand, während eine Liste aktiv ist,** wird seine Fassung zur Sicherung. Nach
   dem Vote kommt also sein neuester Stand zurück.
 - **Ohne aktive Liste fasst das Plugin die Datei nicht an.**
