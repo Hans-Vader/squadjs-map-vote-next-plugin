@@ -54,15 +54,17 @@ Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms
 
 ## Commands
 
-- `/nextvote set layer1 … layerN` – sets the list for the next vote. Every field autocompletes from the layer
-  source. An entry is a layer ID (`Gorodok_RAAS_v1`) or a layer ID with one exclusion per team `Layer|Team1|Team2`
-  (`AlBasrah_AAS_v1|CAF|RGF` = CAF not for team 1, RGF not for team 2). Each team part is a faction (`CAF`), a
-  faction with unit (`CAF+Armored`: only that unit is excluded) or a unit alone (`+Armored`: that unit for every
-  faction of the team), e.g. `Gorodok_RAAS_v1|RGF+Armored|+Mechanized`. After `|` autocomplete suggests the team's
-  factions, after `+` their units. Invalid entries are all reported at once, and nothing is set.
-  Running `set` again replaces the list. Only `layer1` is required; add up to 25 fields via the optional
-  `layer2` … `layer25`, as many as the vote should offer.
-  The vote shows at most `LayerOptionsNumber` (2–6) from `VoteConfig.cfg`.
+- `/nextvote set` – sets the list for the next vote: up to 8 layers, each with three fields that all
+  autocomplete from the layer source.
+  - `layerN` – the layer ID (`Gorodok_RAAS_v1`). Only `layer1` is required; add as many layers as the vote should
+    offer. The vote shows at most `LayerOptionsNumber` (2–6) from `VoteConfig.cfg`.
+  - `layerN_exclude_team1`, `layerN_exclude_team2` – optional, what team 1 / team 2 must not get: a faction
+    (`CAF`), a faction's unit (`CAF+Armored`: only that unit) or a unit for every faction of the team (`+Armored`).
+    Squad's file only knows exclusions, so this cannot force a faction or unit. Fill both or neither: an exclusion
+    for one team alone is not supported.
+
+  The plugin writes `Layer` or `Layer|Team1|Team2` (e.g. `Gorodok_RAAS_v1|RGF+Armored|+Mechanized`). Invalid
+  entries are all reported at once, and nothing is set. Running `set` again replaces the list.
 - `/nextvote status` – phase, active list, backup, last sync.
 - `/nextvote reset` – discards the list and restores the default list. Works during the vote too.
 

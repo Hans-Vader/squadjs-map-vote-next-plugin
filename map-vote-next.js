@@ -15,7 +15,9 @@ const STALE_AFTER = 2.5 * 3600e3;
 const LOCK_FOR = 10 * 60e3; // vote lock falls off by itself if NEW_GAME is missed
 const RETRY_EVERY = 60e3;
 const RELOAD = 'AdminReloadServerConfig';
-const LAYER_FIELDS = 25; // Discord's limit per subcommand; only layer1 is required, so the admin picks the count
+// Three fields per layer (layer, exclude team 1, exclude team 2), Discord allows 25 per subcommand.
+// Only layer1 is required, so the admin picks the count.
+const LAYER_FIELDS = 8;
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
   '⏳ Vote in progress: `/nextvote set` is locked until the next round starts. `/nextvote reset` still works.';
@@ -150,40 +152,53 @@ export function sameRound(list, matchStartTime, now = Date.now()) {
   return now - list.setAt <= STALE_AFTER;
 }
 
-export function suggest(value, index) {
-  const parts = String(value ?? '').split('|').map((part) => part.trim());
-  const typed = parts.pop();
-  const has = (text, part) => text.toLowerCase().includes(part.toLowerCase());
-  if (parts.length === 0) {
-    const out = [];
-    for (const { rawName } of index.values()) {
-      if (has(rawName, typed)) out.push({ name: rawName, value: rawName });
-      if (out.length === 25) break;
+const has = (text, part) => text.toLowerCase().includes(part.toLowerCase());
+const choices = (options) => options.slice(0, 25).map((option) => ({ name: option, value: option }));
+
+export function suggestLayers(typed, index) {
+  const out = [];
+  for (const { rawName } of index.values()) {
+    if (has(rawName, String(typed ?? '').trim())) out.push(rawName);
+    if (out.length === 25) break;
+  }
+  return choices(out);
+}
+
+// Exclusions for one team of the layer in the same row: factions and +Unit, after "Faction+" that faction's units.
+export function suggestSide(layerName, team, typed, index) {
+  const layer = index.get(String(layerName ?? '').trim().toLowerCase());
+  if (!layer) return [];
+  const text = String(typed ?? '').trim();
+  if (!text.includes('+')) {
+    const anyUnit = unitsFor(layer, team, '').map((u) => `+${u}`);
+    return choices([...layer.teams[team], ...anyUnit].filter((option) => has(option, text)));
+  }
+  const [f, u = ''] = text.split('+').map((part) => part.trim());
+  const faction = f ? findFaction(layer, team, f) : '';
+  if (faction === undefined) return [];
+  return choices(unitsFor(layer, team, faction).filter((x) => has(x, u)).map((x) => `${faction}+${x}`));
+}
+
+// Builds `Layer` or `Layer|Team1|Team2` per row of /nextvote set fields; rows that cannot be built become errors.
+export function collectEntries(get, rows = LAYER_FIELDS) {
+  const raw = [];
+  const errors = [];
+  for (let i = 1; i <= rows; i++) {
+    const layer = get(`layer${i}`)?.trim();
+    const [t1, t2] = [1, 2].map((team) => get(`layer${i}_exclude_team${team}`)?.trim());
+    if (!layer) {
+      if (t1 || t2) errors.push(`layer${i}: exclusion without a layer`);
+    } else if (layer.includes('|')) {
+      errors.push(`${layer}: only the layer ID here, exclusions go into layer${i}_exclude_team1/2`);
+    } else if (!t1 && !t2) {
+      raw.push(layer);
+    } else if (!t1 || !t2) {
+      errors.push(`${layer}: exclude for team 1 and team 2 together (one side alone is not supported)`);
+    } else {
+      raw.push(`${layer}|${t1}|${t2}`);
     }
-    return out;
   }
-  const layer = index.get(parts[0].toLowerCase());
-  if (!layer || parts.length > 2) return [];
-  const prefix = [layer.rawName];
-  if (parts.length === 2) {
-    const side1 = resolveSide(layer, 1, parts[1]);
-    if (side1.error) return [];
-    prefix.push(side1.value);
-  }
-  const team = parts.length;
-  let options;
-  if (typed.includes('+')) {
-    const [f, u = ''] = typed.split('+').map((part) => part.trim());
-    const faction = f ? findFaction(layer, team, f) : '';
-    if (faction === undefined) return [];
-    options = unitsFor(layer, team, faction).filter((x) => has(x, u)).map((x) => `${faction}+${x}`);
-  } else {
-    options = layer.teams[team].filter((f) => has(f, typed));
-  }
-  return options.slice(0, 25).map((option) => {
-    const entry = [...prefix, option].join('|');
-    return { name: entry, value: entry };
-  });
+  return { raw, errors };
 }
 
 export default class MapVoteNext extends DiscordBasePlugin {
@@ -318,13 +333,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async registerCommand() {
     if (!this.channel) throw new Error(`channel ${this.options.channelID} not found`);
-    const layerOptions = Array.from({ length: LAYER_FIELDS }, (_, i) => ({
-      type: 3, // STRING
-      name: `layer${i + 1}`,
-      description: `Layer ${i + 1}: Layer or Layer|Team1|Team2 (exclude Faction, Faction+Unit or +Unit)`,
-      required: i === 0,
-      autocomplete: true
-    }));
+    const field = (name, description, required = false) => ({ type: 3, name, description, required, autocomplete: true }); // 3 = STRING
+    const layerOptions = Array.from({ length: LAYER_FIELDS }, (_, i) => [
+      field(`layer${i + 1}`, `Layer ${i + 1} (layer ID)`, i === 0),
+      ...[1, 2].map((team) =>
+        field(`layer${i + 1}_exclude_team${team}`, `Layer ${i + 1}, exclude for team ${team}: Faction, Faction+Unit or +Unit`)
+      )
+    ]).flat();
     await this.options.discordClient.application.commands.create(
       {
         name: 'nextvote',
@@ -351,8 +366,15 @@ export default class MapVoteNext extends DiscordBasePlugin {
       if (interaction.commandName !== 'nextvote' || interaction.channelId !== this.options.channelID) return;
       if (interaction.isAutocomplete()) {
         this.ensureLayers().catch(() => {}); // never wait: Discord gives 3 s
-        const choices = this.isAdmin(interaction.member) ? suggest(interaction.options.getFocused(), this.layers) : [];
-        await interaction.respond(choices);
+        const focused = interaction.options.getFocused(true);
+        const side = /^layer(\d+)_exclude_team([12])$/.exec(focused.name);
+        let options = [];
+        if (this.isAdmin(interaction.member)) {
+          options = side
+            ? suggestSide(interaction.options.getString(`layer${side[1]}`), Number(side[2]), focused.value, this.layers)
+            : suggestLayers(focused.value, this.layers);
+        }
+        await interaction.respond(options);
         return;
       }
       if (!interaction.isChatInputCommand()) return;
@@ -384,12 +406,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
       await interaction.editReply('⚠️ Layer source unreachable, nothing set. Please try again in a minute.');
       return;
     }
-    const raw = [];
-    for (let i = 1; i <= LAYER_FIELDS; i++) {
-      const value = interaction.options.getString(`layer${i}`);
-      if (value) raw.push(value);
-    }
-    const { entries, errors } = validateEntries(raw, this.layers);
+    const { raw, errors: rowErrors } = collectEntries((name) => interaction.options.getString(name));
+    const checked = validateEntries(raw, this.layers);
+    const entries = checked.entries;
+    const errors = [...rowErrors, ...checked.errors];
     if (errors.length || !entries.length) {
       await interaction.editReply(clipLines(['❌ Nothing set:', ...(errors.length ? errors.map((e) => `• ${e}`) : ['• no layers given'])]));
       return;

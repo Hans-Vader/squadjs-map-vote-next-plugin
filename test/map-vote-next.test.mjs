@@ -60,7 +60,7 @@ fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggest, noBackupReason } = mod;
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggestLayers, suggestSide, collectEntries, noBackupReason } = mod;
 
 const LAYERS = {
   Maps: [
@@ -120,11 +120,28 @@ test('sameRound uses 5 min tolerance, 2.5 h fallback', () => {
   assert.equal(sameRound({ matchStart: T, setAt: now - 3 * 3600e3 }, undefined), false);
 });
 
-test('suggest layers and factions per team', () => {
-  assert.deepEqual(suggest('goro', IDX), [{ name: 'Gorodok_RAAS_v1', value: 'Gorodok_RAAS_v1' }]);
-  assert.deepEqual(suggest('gorodok_raas_v1|', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF']);
-  assert.deepEqual(suggest('Gorodok_RAAS_v1|CAF|', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF|CAF', 'Gorodok_RAAS_v1|CAF|RGF']);
-  assert.deepEqual(suggest('x|y|z|', IDX), []);
+test('suggest layers, and per team factions and +Unit', () => {
+  assert.deepEqual(suggestLayers('goro', IDX), [{ name: 'Gorodok_RAAS_v1', value: 'Gorodok_RAAS_v1' }]);
+  const values = (list) => list.map((s) => s.value);
+  assert.deepEqual(values(suggestSide('gorodok_raas_v1', 1, '', IDX)), ['CAF', '+CombinedArms', '+Armored', '+Motorized']);
+  assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 2, 'rg', IDX)), ['RGF']);
+  assert.deepEqual(suggestSide('Nope_v1', 1, '', IDX), []);
+  assert.deepEqual(suggestSide(null, 1, '', IDX), []);
+});
+
+test('collectEntries builds one entry per row', () => {
+  const get = (values) => (name) => values[name] ?? null;
+  assert.deepEqual(
+    collectEntries(get({ layer1: 'A_v1', layer2: ' B_v1 ', layer2_exclude_team1: 'CAF+Armored', layer2_exclude_team2: '+Mechanized' })),
+    { raw: ['A_v1', 'B_v1|CAF+Armored|+Mechanized'], errors: [] }
+  );
+  const { raw, errors } = collectEntries(
+    get({ layer1: 'A_v1|CAF|RGF', layer2: 'B_v1', layer2_exclude_team1: 'CAF', layer3_exclude_team2: 'RGF' })
+  );
+  assert.deepEqual(raw, []);
+  assert.match(errors[0], /only the layer ID here/);
+  assert.match(errors[1], /team 1 and team 2 together/);
+  assert.match(errors[2], /layer3: exclusion without a layer/);
 });
 
 test('validateEntries accepts unit exclusions per team', () => {
@@ -143,13 +160,10 @@ test('validateEntries accepts unit exclusions per team', () => {
 });
 
 test('suggest units after +', () => {
-  assert.deepEqual(suggest('Gorodok_RAAS_v1|caf+', IDX).map((s) => s.value), [
-    'Gorodok_RAAS_v1|CAF+CombinedArms',
-    'Gorodok_RAAS_v1|CAF+Armored',
-    'Gorodok_RAAS_v1|CAF+Motorized'
-  ]);
-  assert.deepEqual(suggest('Gorodok_RAAS_v1|CAF+Armored|+air', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF+Armored|+AirAssault']);
-  assert.deepEqual(suggest('Gorodok_RAAS_v1|XXX+', IDX), []);
+  const values = (list) => list.map((s) => s.value);
+  assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 1, 'caf+', IDX)), ['CAF+CombinedArms', 'CAF+Armored', 'CAF+Motorized']);
+  assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 2, '+air', IDX)), ['+AirAssault']);
+  assert.deepEqual(suggestSide('Gorodok_RAAS_v1', 1, 'RGF+', IDX), []); // RGF is not on team 1
 });
 
 test('buildLayerIndex: first source wins', () => {
@@ -347,7 +361,12 @@ function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', 
     member: { displayName: 'Admin', roles: { cache: new Map(roles.map((r) => [r, {}])) } },
     isChatInputCommand: () => focused === undefined,
     isAutocomplete: () => focused !== undefined,
-    options: { getSubcommand: () => sub, getString: (n) => values[n] ?? null, getFocused: () => focused },
+    // focused: typed text of layer1, or { name, value } for another field
+    options: {
+      getSubcommand: () => sub,
+      getString: (n) => values[n] ?? null,
+      getFocused: () => (typeof focused === 'string' ? { name: 'layer1', value: focused } : focused)
+    },
     reply: rec('reply'),
     deferReply: rec('defer'),
     editReply: rec('edit'),
@@ -356,16 +375,18 @@ function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', 
 }
 const text = (i) => i.log.map((e) => (typeof e.payload === 'string' ? e.payload : e.payload?.content ?? '')).join('\n');
 
-test('registers /nextvote with 25 fields, only layer1 required', async (t) => {
+test('registers /nextvote with 8 layers, two exclude fields each, only layer1 required', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   const [{ data, guildId }] = env.client.created;
   assert.equal(guildId, 'guild');
   assert.equal(data.name, 'nextvote');
   const set = data.options.find((o) => o.name === 'set');
-  assert.equal(set.options.length, 25);
-  assert.ok(set.options.every((o) => o.autocomplete && o.description.length <= 100));
-  assert.deepEqual(set.options.map((o) => o.required), [true, ...Array(24).fill(false)]);
+  assert.equal(set.options.length, 24);
+  assert.deepEqual(set.options.slice(0, 4).map((o) => o.name), ['layer1', 'layer1_exclude_team1', 'layer1_exclude_team2', 'layer2']);
+  assert.equal(set.options.at(-1).name, 'layer8_exclude_team2');
+  assert.ok(set.options.every((o) => o.autocomplete && o.description.length <= 100 && o.name.length <= 32));
+  assert.deepEqual(set.options.map((o) => o.required), [true, ...Array(23).fill(false)]);
 });
 
 test('registers after ready', async (t) => {
@@ -380,7 +401,7 @@ test('registers after ready', async (t) => {
 test('set happy path', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  const i = interaction('set', { layer1: 'gorodok_raas_v1', layer2: 'AlBasrah_AAS_v1|usa|mea' });
+  const i = interaction('set', { layer1: 'gorodok_raas_v1', layer2: 'AlBasrah_AAS_v1', layer2_exclude_team1: 'usa', layer2_exclude_team2: 'mea' });
   await env.plugin.onInteraction(i);
   assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\nAlBasrah_AAS_v1|USA|MEA\r\n`);
   assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
@@ -452,6 +473,9 @@ test('autocomplete', async (t) => {
   const i = interaction(null, {}, { focused: 'goro' });
   await env.plugin.onInteraction(i);
   assert.deepEqual(i.log, [{ type: 'respond', payload: [{ name: 'Gorodok_RAAS_v1', value: 'Gorodok_RAAS_v1' }] }]);
+  const side = interaction(null, { layer3: 'Gorodok_RAAS_v1' }, { focused: { name: 'layer3_exclude_team2', value: 'rgf+armo' } });
+  await env.plugin.onInteraction(side);
+  assert.deepEqual(side.log[0].payload.map((c) => c.value), ['RGF+Armored']);
   const foreign = interaction(null, {}, { focused: 'goro', channelId: 'other' });
   await env.plugin.onInteraction(foreign);
   assert.equal(foreign.log.length, 0);
@@ -551,9 +575,8 @@ test('missed NEW_GAME: list is restored once the next match runs', async (t) => 
 
 // ---- review minors ----
 
-test('entries and autocomplete tolerate spaces around |', () => {
+test('entries tolerate spaces around |', () => {
   assert.deepEqual(validateEntries(['AlBasrah_AAS_v1 | usa | mea'], IDX).entries, ['AlBasrah_AAS_v1|USA|MEA']);
-  assert.deepEqual(suggest('Gorodok_RAAS_v1 | ', IDX).map((s) => s.value), ['Gorodok_RAAS_v1|CAF']);
 });
 
 test('an invalid match start time falls back to the age rule', () => {
@@ -569,7 +592,14 @@ test('wrong faction error names only the affected team', () => {
 test('error reply stays within 2000 characters', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  const values = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`layer${i + 1}`, `Nope_${i}_${'x'.repeat(90)}`]));
+  const long = 'x'.repeat(90);
+  const values = Object.fromEntries(
+    Array.from({ length: 8 }, (_, i) => [
+      [`layer${i + 1}`, `Nope_${i}_${long}`],
+      [`layer${i + 1}_exclude_team1`, long],
+      [`layer${i + 1}_exclude_team2`, long]
+    ]).flat()
+  );
   const i = interaction('set', values);
   await env.plugin.onInteraction(i);
   assert.ok(text(i).length <= 2000, `length ${text(i).length}`);
