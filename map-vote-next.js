@@ -15,6 +15,7 @@ const STALE_AFTER = 2.5 * 3600e3;
 const LOCK_FOR = 10 * 60e3; // vote lock falls off by itself if NEW_GAME is missed
 const RETRY_EVERY = 60e3;
 const RELOAD = 'AdminReloadServerConfig';
+const LAYER_FIELDS = 25; // Discord's limit per subcommand; only layer1 is required, so the admin picks the count
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
   '⏳ Vote in progress: `/nextvote set` is locked until the next round starts. `/nextvote reset` still works.';
@@ -226,11 +227,6 @@ export default class MapVoteNext extends DiscordBasePlugin {
         required: false,
         description: 'URLs of layers.json files (SquadLayerList format). On equal rawName the first one wins.',
         default: ['https://raw.githubusercontent.com/fantinodavide/SquadLayerList/main/layers.json']
-      },
-      layerCount: {
-        required: false,
-        description: 'Number of layer fields in /nextvote set (1–25). Only layer1 is required.',
-        default: 6
       }
     };
   }
@@ -322,12 +318,11 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async registerCommand() {
     if (!this.channel) throw new Error(`channel ${this.options.channelID} not found`);
-    const count = Math.min(Math.max(Number(this.options.layerCount) || 6, 1), 25);
-    const layerOptions = Array.from({ length: count }, (_, i) => ({
+    const layerOptions = Array.from({ length: LAYER_FIELDS }, (_, i) => ({
       type: 3, // STRING
       name: `layer${i + 1}`,
       description: `Layer ${i + 1}: Layer or Layer|Team1|Team2 (exclude Faction, Faction+Unit or +Unit)`,
-      required: i === 0, // only layer1: fill as many as the vote should offer
+      required: i === 0,
       autocomplete: true
     }));
     await this.options.discordClient.application.commands.create(
@@ -390,7 +385,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       return;
     }
     const raw = [];
-    for (let i = 1; i <= 25; i++) {
+    for (let i = 1; i <= LAYER_FIELDS; i++) {
       const value = interaction.options.getString(`layer${i}`);
       if (value) raw.push(value);
     }

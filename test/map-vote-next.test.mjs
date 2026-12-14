@@ -167,7 +167,6 @@ test('plugin contract', () => {
     'channelID',
     'database',
     'discordClient',
-    'layerCount',
     'layerSources',
     'layerVotingPath'
   ]);
@@ -178,7 +177,7 @@ test('plugin contract', () => {
 const T0 = Date.now() - 20 * 60e3;
 const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
 
-async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, layerCount = 2, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, extra = {}, mode = 'tail', serverId = 1, sftp = {} } = {}) {
+async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, extra = {}, mode = 'tail', serverId = 1, sftp = {} } = {}) {
   filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
   const store = { sftp: sftpStub.files, ftp: ftpStub.files }[mode]; // remote file systems; tail = local disk
   if (file !== null) (store ? store.set(filePath, Buffer.from(file)) : fs.writeFileSync(filePath, file)); // file: null → no file
@@ -227,7 +226,7 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   });
   const plugin = new MapVoteNext(
     server,
-    { discordClient: 'discord', database: 'sqlite', channelID: 'chan', adminRoleIDs: ['admin'], layerVotingPath: filePath, layerCount, ...extra },
+    { discordClient: 'discord', database: 'sqlite', channelID: 'chan', adminRoleIDs: ['admin'], layerVotingPath: filePath, ...extra },
     { discord: client, sqlite: db }
   );
   await plugin.prepareToMount();
@@ -357,16 +356,16 @@ function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', 
 }
 const text = (i) => i.log.map((e) => (typeof e.payload === 'string' ? e.payload : e.payload?.content ?? '')).join('\n');
 
-test('registers /nextvote with layerCount fields', async (t) => {
+test('registers /nextvote with 25 fields, only layer1 required', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   const [{ data, guildId }] = env.client.created;
   assert.equal(guildId, 'guild');
   assert.equal(data.name, 'nextvote');
   const set = data.options.find((o) => o.name === 'set');
-  assert.equal(set.options.length, 2);
-  assert.ok(set.options.every((o) => o.autocomplete));
-  assert.deepEqual(set.options.map((o) => o.required), [true, false]);
+  assert.equal(set.options.length, 25);
+  assert.ok(set.options.every((o) => o.autocomplete && o.description.length <= 100));
+  assert.deepEqual(set.options.map((o) => o.required), [true, ...Array(24).fill(false)]);
 });
 
 test('registers after ready', async (t) => {
@@ -568,7 +567,7 @@ test('wrong faction error names only the affected team', () => {
 });
 
 test('error reply stays within 2000 characters', async (t) => {
-  const env = await makeEnv({ layerCount: 25 });
+  const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   const values = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`layer${i + 1}`, `Nope_${i}_${'x'.repeat(90)}`]));
   const i = interaction('set', values);
