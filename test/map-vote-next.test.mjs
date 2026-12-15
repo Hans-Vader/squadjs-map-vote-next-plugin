@@ -199,6 +199,7 @@ test('listView buttons follow the entry count', () => {
   assert.match(full.content, /^Saving failed\n/);
   assert.match(full.content, /draft \(6\/6\)/);
   assert.equal(find(full, ':add').disabled, true);
+  assert.equal(find(full, ':addex').disabled, true);
   assert.ok(ids(full).every((id) => id.startsWith(`mvn:`)));
 });
 
@@ -231,6 +232,20 @@ test('layerView: size menus, layer menu, limits', () => {
   assert.deepEqual(mapMenu.options.filter((o) => o.default).map((o) => o.value), ['Gorodok']);
   assert.deepEqual(find(after, ':layer').options.map((o) => [o.label, o.default]), [['RAAS v1', true]]);
   assert.equal(find(after, ':next').disabled, false);
+  assert.equal(find(after, ':take'), undefined);
+});
+
+test('layerView quick: Add instead of Next, duplicate blocks it', () => {
+  const d = { ...newDraft(['Gorodok_RAAS_v1']), view: 'layer', quick: true };
+  const before = layerView(d, IDX);
+  assert.match(before.content, /no exclusions/);
+  assert.equal(find(before, ':next'), undefined);
+  assert.equal(find(before, ':take').label, 'Add');
+  assert.equal(find(before, ':take').disabled, true);
+  Object.assign(d, { map: 'Gorodok', layer: 'Gorodok_RAAS_v1' });
+  const dup = layerView(d, IDX);
+  assert.match(dup.content, /Already in the list/);
+  assert.equal(find(dup, ':take').disabled, true);
 });
 
 test('excludeView: unit menus depend on the faction', () => {
@@ -633,11 +648,11 @@ async function picker(env) {
   };
 }
 
-test('picker: add a layer with exclusions end to end', async (t) => {
+test('picker: add with and without exclusions end to end', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   const go = await picker(env);
-  assert.match((await go('add')).content, /Add layer 1\/6/);
+  assert.match((await go('addex')).content, /Add layer 1\/6/);
   await go('map:medium', ['Gorodok']);
   await go('layer', ['Gorodok_RAAS_v1']);
   assert.match((await go('next')).content, /Gorodok_RAAS_v1 – exclusions/);
@@ -649,11 +664,11 @@ test('picker: add a layer with exclusions end to end', async (t) => {
   await go('t2u', ['AirAssault']);
   const list = await go('take');
   assert.match(list.content, /1\. `Gorodok_RAAS_v1\|CAF\+Armored\|\+AirAssault`/);
-  await go('add');
+  // quick add: no exclusion screen, Add takes the layer as is
+  assert.match((await go('add')).content, /no exclusions/);
   await go('map:medium', ['Al Basrah']);
   await go('layer', ['AlBasrah_AAS_v1']);
-  await go('next');
-  await go('take');
+  assert.match((await go('take')).content, /2\. `AlBasrah_AAS_v1`/);
   const set = click(`mvn:${tokenOf(env)}:set`);
   await env.plugin.onInteraction(set);
   assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1|CAF+Armored|+AirAssault\r\nAlBasrah_AAS_v1\r\n`);
@@ -663,7 +678,7 @@ test('picker: back keeps map and layer, map change clears them', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   const go = await picker(env);
-  await go('add');
+  await go('addex');
   await go('map:medium', ['Gorodok']);
   await go('layer', ['Gorodok_RAAS_v1']);
   await go('next');

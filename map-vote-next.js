@@ -227,6 +227,7 @@ export function newDraft(entries = []) {
     map: null,
     layer: null,
     ex: emptySides(),
+    quick: false, // added without the exclusion screen
     remove: null, // entry waiting for the remove confirmation
     touchedAt: Date.now(),
     busy: false
@@ -279,6 +280,7 @@ export function listView(draft, notice = '') {
     components: [
       row(
         button(draft, 'add', 'Add layer', { style: 1, disabled: n >= MAX_LAYERS }),
+        button(draft, 'addex', 'Add with exclusions', { disabled: n >= MAX_LAYERS }),
         button(draft, 'rm', 'Remove layer', { disabled: n === 0 }),
         button(draft, 'set', 'Set', { style: 1, disabled: n === 0 }),
         button(draft, 'cancel', 'Cancel', { style: 4 })
@@ -305,7 +307,9 @@ export function confirmRemoveView(draft) {
 }
 
 export function layerView(draft, index) {
-  const lines = [`**Add layer ${draft.entries.length + 1}/${MAX_LAYERS} – pick map and layer**`];
+  const lines = [`**Add layer ${draft.entries.length + 1}/${MAX_LAYERS} – pick map and layer${draft.quick ? ' (no exclusions)' : ''}**`];
+  const hint = draft.quick && draft.layer ? draftEntry(draft).hint : undefined;
+  if (hint) lines.push(hint);
   const rows = [];
   for (const [bucket, maps] of Object.entries(mapsBySize(index))) {
     if (!maps.length) continue;
@@ -318,7 +322,10 @@ export function layerView(draft, index) {
   rows.push(
     row(select(draft, 'layer', 'Layer', layers, { chosen: draft.layer, placeholderOption: { label: 'Pick a map first', value: NONE } }))
   );
-  rows.push(row(button(draft, 'back', 'Back'), button(draft, 'next', 'Next', { style: 1, disabled: !draft.layer })));
+  const go = draft.quick
+    ? button(draft, 'take', 'Add', { style: 1, disabled: !draft.layer || Boolean(hint) })
+    : button(draft, 'next', 'Next', { style: 1, disabled: !draft.layer });
+  rows.push(row(button(draft, 'back', 'Back'), go));
   return { content: lines.join('\n'), components: rows };
 }
 
@@ -560,8 +567,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (draft.busy) return ephemeral(BUSY_TEXT);
     draft.touchedAt = Date.now();
     if (action === 'set') return this.pickerSet(interaction, draft);
-    if (action === 'add') {
-      Object.assign(draft, { view: 'layer', map: null, layer: null, ex: newDraft().ex });
+    if (action === 'add' || action === 'addex') {
+      Object.assign(draft, { view: 'layer', quick: action === 'add', map: null, layer: null, ex: newDraft().ex });
       return interaction.update(layerView(draft, this.layers));
     }
     if (action === 'cancel') {

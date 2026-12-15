@@ -61,14 +61,15 @@ Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms
 
 - `/nextvote set` – opens a picker, visible only to you, for the list of the next vote (up to 6 layers; the vote
   shows at most `LayerOptionsNumber`, 2–6, from `VoteConfig.cfg`). Nothing is written until you press **Set**.
-  - **List:** the draft with *Add layer*, *Remove layer*, *Set* and *Cancel*. If a list is active, the draft starts
-    with it, so you can change one layer without picking the others again.
+  - **List:** the draft with *Add layer*, *Add with exclusions*, *Remove layer*, *Set* and *Cancel*. If a list is
+    active, the draft starts with it, so you can change one layer without picking the others again.
   - **Remove layer:** pick the layer from a menu, then confirm with *Yes, remove* (*No* goes back to the list). This
     only changes the draft; the server gets it with *Set*. To drop the whole list use `/nextvote reset`.
-  - **Add layer, screen 1:** maps in three menus by size – Small (< 3 km), Medium (3–4.5 km), Large (≥ 4.5 km); a
+  - **Add, screen 1:** maps in three menus by size – Small (< 3 km), Medium (3–4.5 km), Large (≥ 4.5 km); a
     map's size is its largest layer – then the layer of that map (e.g. `RAAS v1`). Training, Jensen's Range and
-    Tutorial layers are not offered.
-  - **Add layer, screen 2 (optional exclusions):** per team a faction menu (*No exclusion*, *All factions*, or a
+    Tutorial layers are not offered. *Add layer* takes the layer as is with *Add*, without screen 2; *Add with
+    exclusions* goes on with *Next*.
+  - **Add with exclusions, screen 2:** per team a faction menu (*No exclusion*, *All factions*, or a
     faction) and a unit menu. A faction alone excludes it (`CAF`), a faction with a unit excludes only that unit
     (`CAF+Armored`), *All factions* with a unit excludes that unit for every faction of the team (`+Armored`).
     Squad's file only knows exclusions, so this cannot force a faction or unit. Exclude for both teams or neither:
