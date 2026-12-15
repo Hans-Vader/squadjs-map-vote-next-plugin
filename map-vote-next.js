@@ -35,11 +35,12 @@ const NOT_LOADED_TEXT =
 const FIXED_WARNING =
   '⚠️ An admin has fixed the next layer (AdminSetNextLayer). The vote may not happen.';
 
-// Squad votes from LayerVoting.cfg, or from these while their condition holds; each is optional and gets the list too.
+// Squad votes from LayerVoting.cfg, or from the low players / night file while few players are on / at night.
+// Those sit in the same folder and get the list too, but only if the server has them.
 const FILES = [
-  { key: 'backup', option: 'layerVotingPath', name: 'LayerVoting.cfg' },
-  { key: 'lowBackup', option: 'layerVotingLowPlayersPath', name: 'LayerVotingLowPlayers.cfg', when: 'while few players are on' },
-  { key: 'nightBackup', option: 'layerVotingNightPath', name: 'LayerVotingNight.cfg', when: 'at night' }
+  { key: 'backup', name: 'LayerVoting.cfg' },
+  { key: 'lowBackup', name: 'LayerVotingLowPlayers.cfg', optional: true },
+  { key: 'nightBackup', name: 'LayerVotingNight.cfg', optional: true }
 ];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -194,11 +195,11 @@ export function isMarked(buf) {
 }
 
 // Why a read of LayerVoting.cfg (Buffer, null = missing, Error = read failed) cannot become the backup.
-// `file` is the path plus where it was looked for, see fileWhere(); `name` and `option` say which of the files.
-export function noBackupReason(read, file, name = 'LayerVoting.cfg', option = 'layerVotingPath') {
+// `file` is the path plus where it was looked for, see fileWhere(); `name` says which of the files.
+export function noBackupReason(read, file, name = 'LayerVoting.cfg') {
   const fix = `Please upload the server's normal ${name} again by hand.`;
   if (read instanceof Error) return `Could not read ${name} (${file}): ${read.message}`;
-  if (read == null) return `There is no ${name} at ${file}. Check \`${option}\` or upload the file.`;
+  if (read == null) return `There is no ${name} at ${file}. Check \`layerVotingPath\` or upload the file.`;
   if (isMarked(read)) {
     return (
       `${name} still holds a list the plugin wrote itself (first line starts with \`// MapVoteNext\`). ` +
@@ -370,23 +371,11 @@ export default class MapVoteNext extends DiscordBasePlugin {
       layerVotingPath: {
         required: true,
         description:
-          'Path to LayerVoting.cfg as the logReaderMode transport sees it (local, or on the SFTP/FTP server).',
+          'Path to LayerVoting.cfg as the logReaderMode transport sees it (local, or on the SFTP/FTP server). ' +
+          'LayerVotingLowPlayers.cfg and LayerVotingNight.cfg in the same folder get the list too, if present.',
         default: '',
         example: '/SquadGame/ServerConfig/LayerVoting.cfg'
       },
-      ...Object.fromEntries(
-        FILES.filter((f) => f.when).map((f) => [
-          f.option,
-          {
-            required: false,
-            description:
-              `Path to ${f.name}, same rules as layerVotingPath. Squad votes from it ${f.when}; ` +
-              'if set, the list is written there too. Empty: file is left alone.',
-            default: '',
-            example: `/SquadGame/ServerConfig/${f.name}`
-          }
-        ])
-      ),
       layerSources: {
         required: false,
         description: 'URLs of layers.json files (SquadLayerList format). On equal rawName the first one wins.',
@@ -628,14 +617,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
       // take the server's current lists as backup right before we overwrite them
       for (const f of this.files()) {
         const current = await this.readFile(f).catch((err) => err);
+        if (this.absent(f, current)) continue;
         const taken = Buffer.isBuffer(current) && !isMarked(current) && this.takeBackup(f, current);
         if (!taken && !this.state[f.key]) {
-          return `❌ Nothing set, no backup of ${f.name}. ${noBackupReason(current, this.fileWhere(f), f.name, f.option)}`;
+          return `❌ Nothing set, no backup of ${f.name}. ${noBackupReason(current, this.fileWhere(f), f.name)}`;
         }
       }
     }
-    const unbacked = this.files().find((f) => !this.state[f.key]);
-    if (unbacked) return `❌ Nothing set, no backup of ${unbacked.name}.`;
+    if (!this.state.backup) return '❌ Nothing set, no backup of LayerVoting.cfg.';
     try {
       await this.server.updateServerInformation(); // fresh matchStartTime for the round fingerprint
     } catch {}
@@ -689,7 +678,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
     for (const f of this.files()) {
       const backup = this.state[f.key];
-      lines.push(`**Backup ${f.name}:** ${backup ? `present, taken ${ts(backup.at)}` : 'none'}`);
+      if (backup || !f.optional) lines.push(`**Backup ${f.name}:** ${backup ? `present, taken ${ts(backup.at)}` : 'none'}`);
     }
     if (this.lastSync) {
       lines.push(`**Last sync:** ${this.lastSync.ok ? 'ok' : `failed (${this.lastSync.error})`}, ${ts(this.lastSync.at)}`);
@@ -803,9 +792,16 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return ops.fs();
   }
 
-  // The configured files the list goes into; `key` is the state field of the file's backup.
+  // The files the list goes into, all in the folder of layerVotingPath; `key` is the state field of the file's backup.
   files() {
-    return FILES.filter((f) => this.options[f.option]).map((f) => ({ ...f, path: this.options[f.option] }));
+    const main = this.options.layerVotingPath;
+    const dir = main.slice(0, main.search(/[^/\\]*$/)); // keeps the trailing / or \
+    return FILES.map((f) => ({ ...f, path: f.optional ? dir + f.name : main }));
+  }
+
+  // An optional file the server does not have and we never backed up: left alone, never created.
+  absent(f, current) {
+    return f.optional && current === null && !this.state[f.key];
   }
 
   // Path plus transport, so a "missing" report says where the plugin looked.
@@ -903,6 +899,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     let wrote = false;
     for (const f of this.files()) {
       const current = await this.readFile(f);
+      if (this.absent(f, current)) continue;
       if (current && !isMarked(current)) this.takeBackup(f, current);
       const wanted = renderList(list.entries, this.backupBuf(f));
       if (current && current.equals(wanted)) continue;
@@ -928,6 +925,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const unbacked = [];
     for (const f of this.files()) {
       const current = await this.readFile(f);
+      if (this.absent(f, current)) continue;
       if (current && !isMarked(current) && this.takeBackup(f, current)) continue;
       const backup = this.backupBuf(f);
       if (!backup) {
@@ -1095,11 +1093,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
     let taken = false;
     for (const f of this.files()) {
       const current = await this.readFile(f).catch((err) => err);
+      if (this.absent(f, current)) continue;
       if (Buffer.isBuffer(current) && !isMarked(current) && this.takeBackup(f, current)) {
         taken = true;
       } else if (!this.state[f.key]) {
         await this.notify(
-          `⚠️ No backup of ${f.name}, \`/nextvote set\` is locked. ${noBackupReason(current, this.fileWhere(f), f.name, f.option)}`
+          `⚠️ No backup of ${f.name}, \`/nextvote set\` is locked. ${noBackupReason(current, this.fileWhere(f), f.name)}`
         );
       }
     }

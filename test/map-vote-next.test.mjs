@@ -274,8 +274,6 @@ test('plugin contract', () => {
     'database',
     'discordClient',
     'layerSources',
-    'layerVotingLowPlayersPath',
-    'layerVotingNightPath',
     'layerVotingPath'
   ]);
 });
@@ -843,30 +841,32 @@ for (const mode of ['sftp', 'ftp']) {
   });
 }
 
-// Squad votes from LayerVotingLowPlayers.cfg while few players are on, so the list goes into both files.
+// Squad votes from LayerVotingLowPlayers.cfg / LayerVotingNight.cfg instead; they sit next to LayerVoting.cfg.
 const LOW = 'Sumari_Seed_v1\nAlBasrah_AAS_v1\n';
-const lowFile = (text = LOW) => {
-  const p = path.join(fs.mkdtempSync(path.join(TMP, 'low-')), 'LayerVotingLowPlayers.cfg');
-  if (text !== null) fs.writeFileSync(p, text);
-  return p;
+const NIGHT = 'Narva_RAAS_v1\r\n';
+// Folder with LayerVoting.cfg (written by makeEnv) and the given siblings; returns the LayerVoting.cfg path.
+const folderWith = (siblings) => {
+  const dir = fs.mkdtempSync(path.join(TMP, 'cfg-'));
+  for (const [name, text] of Object.entries(siblings)) fs.writeFileSync(path.join(dir, name), text);
+  return path.join(dir, 'LayerVoting.cfg');
 };
+const sibling = (env, name) => fs.readFileSync(path.join(path.dirname(env.filePath), name), 'utf8');
 
-test('low players and night file: backed up, written, restored, one reload each', async (t) => {
-  const low = lowFile();
-  const night = lowFile('Narva_RAAS_v1\r\n');
-  const env = await makeEnv({ extra: { layerVotingLowPlayersPath: low, layerVotingNightPath: night } });
+test('low players and night file next to LayerVoting.cfg: backed up, written, restored, one reload each', async (t) => {
+  const filePath = folderWith({ 'LayerVotingLowPlayers.cfg': LOW, 'LayerVotingNight.cfg': NIGHT });
+  const env = await makeEnv({ filePath });
   t.after(() => env.plugin.unmount());
   assert.equal(Buffer.from(env.row().lowBackup.b64, 'base64').toString(), LOW);
   await setVia(env, ['Gorodok_RAAS_v1']);
   assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\n`);
-  assert.equal(fs.readFileSync(low, 'utf8'), `${MARKER}\nGorodok_RAAS_v1\n`); // own line ending
-  assert.equal(fs.readFileSync(night, 'utf8'), `${MARKER}\r\nGorodok_RAAS_v1\r\n`);
+  assert.equal(sibling(env, 'LayerVotingLowPlayers.cfg'), `${MARKER}\nGorodok_RAAS_v1\n`); // own line ending
+  assert.equal(sibling(env, 'LayerVotingNight.cfg'), `${MARKER}\r\nGorodok_RAAS_v1\r\n`);
   assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
   await env.plugin.onRoundEnded();
   await env.plugin.onNewGame();
   assert.equal(env.file(), ORIGINAL);
-  assert.equal(fs.readFileSync(low, 'utf8'), LOW);
-  assert.equal(fs.readFileSync(night, 'utf8'), 'Narva_RAAS_v1\r\n');
+  assert.equal(sibling(env, 'LayerVotingLowPlayers.cfg'), LOW);
+  assert.equal(sibling(env, 'LayerVotingNight.cfg'), NIGHT);
   assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig', 'AdminReloadServerConfig']);
   const status = interaction('status');
   await env.plugin.onInteraction(status);
@@ -874,15 +874,32 @@ test('low players and night file: backed up, written, restored, one reload each'
   assert.match(text(status), /Backup LayerVotingNight\.cfg:\*\* present/);
 });
 
-test('low players file missing: set is refused and names the file', async (t) => {
-  const low = lowFile(null);
-  const env = await makeEnv({ extra: { layerVotingLowPlayersPath: low } });
+test('missing low players / night file is skipped, never created', async (t) => {
+  const filePath = folderWith({ 'LayerVotingNight.cfg': NIGHT });
+  const env = await makeEnv({ filePath });
   t.after(() => env.plugin.unmount());
-  assert.ok(env.channel.sent.some((m) => m.includes('No backup of LayerVotingLowPlayers.cfg') && m.includes(low)));
-  const c = await setVia(env, ['Gorodok_RAAS_v1']);
-  assert.match(text(c), /no backup of LayerVotingLowPlayers\.cfg/);
+  assert.ok(!env.channel.sent.some((m) => m.includes('No backup')));
+  await setVia(env, ['Gorodok_RAAS_v1']);
+  assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\n`);
+  assert.equal(sibling(env, 'LayerVotingNight.cfg'), `${MARKER}\r\nGorodok_RAAS_v1\r\n`);
+  assert.equal(fs.existsSync(path.join(path.dirname(filePath), 'LayerVotingLowPlayers.cfg')), false);
+  await env.plugin.onRoundEnded();
+  await env.plugin.onNewGame();
   assert.equal(env.file(), ORIGINAL);
-  assert.deepEqual(env.rcon.calls, []);
+  assert.equal(sibling(env, 'LayerVotingNight.cfg'), NIGHT);
+  assert.equal(fs.existsSync(path.join(path.dirname(filePath), 'LayerVotingLowPlayers.cfg')), false);
+  assert.ok(env.channel.sent.at(-1).includes('default list active again'));
+});
+
+test('sibling paths keep the folder of layerVotingPath, also with backslashes', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  env.plugin.options.layerVotingPath = 'C:\\squad\\ServerConfig\\LayerVoting.cfg';
+  assert.deepEqual(env.plugin.files().map((f) => f.path), [
+    'C:\\squad\\ServerConfig\\LayerVoting.cfg',
+    'C:\\squad\\ServerConfig\\LayerVotingLowPlayers.cfg',
+    'C:\\squad\\ServerConfig\\LayerVotingNight.cfg'
+  ]);
 });
 
 test('sftp: a write that silently came out short is undone and not reloaded', async (t) => {

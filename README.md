@@ -1,7 +1,7 @@
 # MapVoteNext – SquadJS plugin
 
 Admins pick in a Discord channel which layers the **next** map vote offers. The plugin writes `LayerVoting.cfg` on
-the game server (and, if configured, `LayerVotingLowPlayers.cfg` and `LayerVotingNight.cfg`), sends
+the game server (and `LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg` next to it, if present), sends
 `AdminReloadServerConfig` via RCON and, after the vote, puts back the files that were active before. State lives in the database. After a crash of SquadJS or the game server, the plugin restores the
 right state.
 
@@ -13,9 +13,8 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
   conflict with the layers you set.
 - **A normal `LayerVoting.cfg`** on the server. It is backed up on first start and serves as the default list.
 - **`LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg`:** Squad votes from these instead of `LayerVoting.cfg` while
-  few players are on or at night. If the server has them, set `layerVotingLowPlayersPath` / `layerVotingNightPath`,
-  otherwise an admin list is ignored in those phases (e.g. while seeding). Each configured file is backed up and
-  restored like `LayerVoting.cfg` and must exist on the server.
+  few players are on or at night. The plugin looks for them in the folder of `layerVotingPath`; each one it finds gets
+  the list too and is backed up and restored like `LayerVoting.cfg`. A missing one is skipped and never created.
 - **Discord bot** invited with the `applications.commands` scope (in addition to `bot`). Without this scope
   `/nextvote` does not show up.
 - **SquadJS** (current `master`, Node ≥ 20, discord.js ≥ 14.17) with a `sequelize` connector (e.g. `sqlite`) and the
@@ -39,8 +38,6 @@ Copy `map-vote-next.js` to `squad-server/plugins/` and add it to `config.json`:
   "channelID": "123456789012345678",
   "adminRoleIDs": ["123456789012345678"],
   "layerVotingPath": "/SquadGame/ServerConfig/LayerVoting.cfg",
-  "layerVotingLowPlayersPath": "/SquadGame/ServerConfig/LayerVotingLowPlayers.cfg",
-  "layerVotingNightPath": "/SquadGame/ServerConfig/LayerVotingNight.cfg",
   "layerSources": ["https://raw.githubusercontent.com/fantinodavide/SquadLayerList/main/layers.json"]
 }
 ```
@@ -51,9 +48,7 @@ Copy `map-vote-next.js` to `squad-server/plugins/` and add it to `config.json`:
 | `database` | yes | `sqlite` | Sequelize connector for the state (table `MapVoteNext_State`) |
 | `channelID` | yes | – | Channel for `/nextvote` and all messages |
 | `adminRoleIDs` | yes | – | Roles allowed to use `/nextvote` |
-| `layerVotingPath` | yes | – | Path to `LayerVoting.cfg` as the transport sees it: local for `tail`, on the SFTP/FTP server otherwise |
-| `layerVotingLowPlayersPath` | no | – | Path to `LayerVotingLowPlayers.cfg`, same rules; empty: file is left alone |
-| `layerVotingNightPath` | no | – | Path to `LayerVotingNight.cfg`, same rules; empty: file is left alone |
+| `layerVotingPath` | yes | – | Path to `LayerVoting.cfg` as the transport sees it: local for `tail`, on the SFTP/FTP server otherwise. `LayerVotingLowPlayers.cfg` and `LayerVotingNight.cfg` are looked for in the same folder |
 | `layerSources` | no | SquadLayerList `main` | `layers.json` URLs; on duplicate `rawName` the first source wins (e.g. add `…/SquadLayerList/main/mods/supermod/layers.json`) |
 
 Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `factions[]` with `factionId` and
@@ -85,7 +80,7 @@ Errors are visible only to the caller. Success messages and status are visible t
 
 ## Behaviour
 
-Everything below about `LayerVoting.cfg` applies to each configured file; all files get the same list and one reload.
+Everything below about `LayerVoting.cfg` applies to each of these files that exists; all files get the same list and one reload.
 
 - **A list applies to exactly one vote.** Afterwards (when the next round starts) the plugin writes the backed-up
   `LayerVoting.cfg` back byte for byte.
