@@ -9,8 +9,21 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
 
 ## Requirements
 
-- **Game server:** `MapRotationMode=LayerVote` in `Server.cfg`. A `VoteConfig.cfg` without restrictions that could
-  conflict with the layers you set.
+- **`Server.cfg`:**
+  - `MapRotationMode=LayerList_Vote`: the end-of-match vote draws its options from `LayerVoting.cfg`.
+  - `UseVoteLayer=true`: without it there is no layer vote.
+  - `TimeBeforeVote` (end screen) + `LayerVoteDuration` + `TeamVote_Duration` (both in `VoteConfig.cfg`) well below
+    10 minutes: the `set` lock lifts by itself 10 minutes after round end.
+- **`VoteConfig.cfg`:** Squad filters the list before it shows the vote. Each of these settings can drop layers the
+  admins picked:
+  - `LayerOptionsNumber=6`: the vote shows at most this many options (2–6). With a lower value, Squad shows only
+    part of a longer list.
+  - `GameModeChoices` all `0` (unlimited). A limit drops layers of that game mode once it is reached.
+  - Only if you put two layers of one map on the list: `UniqueMap=false`, otherwise Squad may merge them into one
+    option with a random game mode.
+  - `CanRegenerateLayerList=false`: a regenerated list could replace the chosen options.
+  - `LowPlayerCountThreshold` and `NightTime` switch the vote to `LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg`.
+    The plugin writes the list to every one of these files that exists, so it does not matter which one is active.
 - **A normal `LayerVoting.cfg`** on the server. It is backed up on first start and serves as the default list.
 - **`LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg`:** Squad votes from these instead of `LayerVoting.cfg` while
   few players are on or at night. The plugin looks for them in the folder of `layerVotingPath`; each one it finds gets
@@ -120,21 +133,6 @@ Everything below about `LayerVoting.cfg` applies to each of these files that exi
 
 Each Squad server gets its own channel and its own `channelID`. If several SquadJS instances share one bot, only the
 instance whose channel matches replies. State is kept separately per server `id`, even in a shared database.
-
-## Test-server checklist
-
-Only a real server can answer these:
-
-1. Does `AdminReloadServerConfig` re-read `LayerVoting.cfg` mid-round, and does the vote at round end use it?
-   (According to the PoC: yes.)
-2. Does Squad pick `LayerOptionsNumber` layers from a longer list, or does it only show the first ones?
-3. Do `Faction+Unit` and `+Unit` exclude what they should (taken from the Squad wiki, not yet seen on a server)?
-   Is more than one exclusion per team possible? The plugin accepts exactly one per team.
-4. Does a map change via `AdminChangeLayer` trigger a round end (`ROUND_ENDED`)? Then the list counts as used
-   instead of discarded.
-5. Does the vote happen after round end (end screen, after `TimeBeforeVote`)? The lock depends on this.
-6. Does the play time from `ShowServerInfo` (SquadJS `matchStartTime`) restart with every match, when the map loads?
-   Round detection depends on this.
 
 ## Test
 
