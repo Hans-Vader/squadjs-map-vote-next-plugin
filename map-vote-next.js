@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { Readable, Writable } from 'node:stream';
 
@@ -15,6 +16,11 @@ const STALE_AFTER = 2.5 * 3600e3;
 const LOCK_FOR = 10 * 60e3; // vote lock falls off by itself if NEW_GAME is missed
 const RETRY_EVERY = 60e3;
 const RELOAD = 'AdminReloadServerConfig';
+const MAX_LAYERS = 6; // the vote shows at most 6 (VoteConfig.cfg LayerOptionsNumber 2–6)
+const NONE = '__none';
+const ALL = '__all';
+const WHOLE = '__whole';
+const BUCKET_LABELS = { small: 'Small', medium: 'Medium', large: 'Large' };
 // The vote shows at most 6 layers (VoteConfig.cfg LayerOptionsNumber 2–6). Three fields per layer (layer,
 // exclude team 1, exclude team 2) stay within Discord's 25 per subcommand. Only layer1 is required.
 const LAYER_FIELDS = 6;
@@ -243,6 +249,126 @@ export function collectEntries(get, rows = LAYER_FIELDS) {
     }
   }
   return { raw, errors };
+}
+
+// ---- layer picker: draft and views (plain Discord API JSON) ----
+
+const emptySides = () => ({ 1: { faction: null, unit: null }, 2: { faction: null, unit: null } });
+
+export function newDraft(entries = []) {
+  return {
+    token: randomUUID().slice(0, 8),
+    entries: [...entries],
+    view: 'list',
+    map: null,
+    layer: null,
+    ex: emptySides(),
+    touchedAt: Date.now(),
+    busy: false
+  };
+}
+
+// null = no exclusion, undefined = incomplete ("all factions" without a unit), else the team part.
+function sideText({ faction, unit }) {
+  if (faction == null) return null;
+  if (faction === '*') return unit ? `+${unit}` : undefined;
+  return unit ? `${faction}+${unit}` : faction;
+}
+
+export function draftEntry(draft) {
+  const sides = [sideText(draft.ex[1]), sideText(draft.ex[2])];
+  const open = sides.indexOf(undefined);
+  if (open !== -1) return { hint: `Pick a unit for team ${open + 1}.` };
+  if ((sides[0] === null) !== (sides[1] === null)) return { hint: 'Exclude for both teams or neither.' };
+  const entry = sides[0] === null ? draft.layer : `${draft.layer}|${sides[0]}|${sides[1]}`;
+  return draft.entries.includes(entry) ? { hint: 'Already in the list.' } : { entry };
+}
+
+const id = (draft, action) => `mvn:${draft.token}:${action}`;
+const row = (...components) => ({ type: 1, components });
+const button = (draft, action, label, { style = 2, disabled = false } = {}) => ({
+  type: 2,
+  style,
+  label,
+  custom_id: id(draft, action),
+  disabled
+});
+// A disabled select still needs one option, so `placeholderOption` stands in for an empty list.
+function select(draft, action, placeholder, options, { disabled = false, chosen, placeholderOption } = {}) {
+  const list = options.length ? options.slice(0, 25) : [placeholderOption ?? { label: '—', value: NONE }];
+  return {
+    type: 3,
+    custom_id: id(draft, action),
+    placeholder,
+    options: list.map((o) => (o.value === chosen ? { ...o, default: true } : o)),
+    disabled: disabled || !options.length
+  };
+}
+
+export function listView(draft, notice = '') {
+  const n = draft.entries.length;
+  const lines = [`**Next vote – draft (${n}/${MAX_LAYERS})**`];
+  lines.push(...(n ? draft.entries.map((e, i) => `${i + 1}. \`${e}\``) : ['No layers yet. Add up to 6.']));
+  return {
+    content: clipLines(notice ? [notice, ...lines] : lines),
+    components: [
+      row(
+        button(draft, 'add', 'Add layer', { style: 1, disabled: n >= MAX_LAYERS }),
+        button(draft, 'pop', 'Remove last', { disabled: n === 0 }),
+        button(draft, 'set', 'Set', { style: 1, disabled: n === 0 }),
+        button(draft, 'cancel', 'Cancel', { style: 4 })
+      )
+    ]
+  };
+}
+
+export function layerView(draft, index) {
+  const lines = [`**Add layer ${draft.entries.length + 1}/${MAX_LAYERS} – pick map and layer**`];
+  const rows = [];
+  for (const [bucket, maps] of Object.entries(mapsBySize(index))) {
+    if (!maps.length) continue;
+    if (maps.length > 25) lines.push(`${maps.length - 25} maps not shown`); // ponytail: only 3 rows free for maps
+    const options = maps.map((m) => ({ label: m, value: m }));
+    rows.push(row(select(draft, `map:${bucket}`, `${BUCKET_LABELS[bucket]} (${maps.length})`, options, { chosen: draft.map })));
+  }
+  const layers = draft.map ? layersOfMap(index, draft.map).map((l) => ({ label: l.label, value: l.rawName })) : [];
+  rows.push(
+    row(select(draft, 'layer', 'Layer', layers, { chosen: draft.layer, placeholderOption: { label: 'Pick a map first', value: NONE } }))
+  );
+  rows.push(row(button(draft, 'back', 'Back'), button(draft, 'next', 'Next', { style: 1, disabled: !draft.layer })));
+  return { content: lines.join('\n'), components: rows };
+}
+
+export function excludeView(draft, index) {
+  const layer = index.get(String(draft.layer).toLowerCase());
+  const result = draftEntry(draft);
+  const lines = [`**${draft.layer} – exclusions (optional)**`];
+  if (result.hint) lines.push(result.hint);
+  const rows = [1, 2].flatMap((team) => {
+    const side = draft.ex[team];
+    const factions = [
+      { label: 'No exclusion', value: NONE },
+      { label: 'All factions (pick a unit)', value: ALL },
+      ...(layer?.teams[team] ?? []).map((f) => ({ label: f, value: f }))
+    ];
+    const chosenFaction = side.faction == null ? NONE : side.faction === '*' ? ALL : side.faction;
+    let units = [];
+    if (layer && side.faction === '*') units = unitsFor(layer, team, '');
+    else if (layer && side.faction) units = [WHOLE, ...unitsFor(layer, team, side.faction)];
+    const unitOptions = units.map((u) => (u === WHOLE ? { label: 'Whole faction', value: WHOLE } : { label: u, value: u }));
+    const chosenUnit = side.unit ?? (side.faction && side.faction !== '*' ? WHOLE : undefined);
+    return [
+      row(select(draft, `t${team}f`, `Team ${team}: faction`, factions, { chosen: chosenFaction })),
+      row(
+        select(draft, `t${team}u`, `Team ${team}: unit`, unitOptions, {
+          chosen: chosenUnit,
+          placeholderOption: { label: 'Pick a faction first', value: NONE }
+        })
+      )
+    ];
+  });
+  rows.push(row(button(draft, 'back', 'Back'), button(draft, 'take', 'Take layer', { style: 1, disabled: Boolean(result.hint) })));
+  return { content: lines.join('\n'), components: rows };
 }
 
 export default class MapVoteNext extends DiscordBasePlugin {

@@ -60,18 +60,29 @@ fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggestLayers, suggestSide, collectEntries, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap } = mod;
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggestLayers, suggestSide, collectEntries, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView } = mod;
 
 const LAYERS = {
   Maps: [
     {
       rawName: 'Gorodok_RAAS_v1',
+      mapName: 'Gorodok',
+      gamemode: 'RAAS',
+      layerVersion: 'v1',
+      mapSize: '4.1x4.1 km',
       factions: [
         { factionId: 'CAF', defaultUnit: 'CAF_LO_CombinedArms', types: ['Armored', 'Motorized'], availableOnTeams: [1, 2] },
         { factionId: 'RGF', defaultUnit: 'RGF_LO_CombinedArms', types: ['Armored', 'AirAssault'], availableOnTeams: [2] }
       ]
     },
-    { rawName: 'AlBasrah_AAS_v1', factions: [{ factionId: 'USA', availableOnTeams: [1] }, { factionId: 'MEA', availableOnTeams: [2] }] }
+    {
+      rawName: 'AlBasrah_AAS_v1',
+      mapName: 'Al Basrah',
+      gamemode: 'AAS',
+      layerVersion: 'v1',
+      mapSize: '4.0x4.0 km',
+      factions: [{ factionId: 'USA', availableOnTeams: [1] }, { factionId: 'MEA', availableOnTeams: [2] }]
+    }
   ]
 };
 const IDX = buildLayerIndex([LAYERS.Maps]);
@@ -191,6 +202,67 @@ test('mapsBySize and layersOfMap', () => {
     { rawName: 'Yehorivka_Skirmish_v1', label: 'Skirmish v1' }
   ]);
   assert.deepEqual(layersOfMap(idx, 'Modded'), [{ rawName: 'Modded_AAS_v2', label: 'Modded_AAS_v2' }]);
+});
+
+const ids = (view) => view.components.flatMap((row) => row.components.map((c) => c.custom_id));
+const find = (view, suffix) => view.components.flatMap((r) => r.components).find((c) => c.custom_id.endsWith(suffix));
+
+test('draftEntry builds entries and hints', () => {
+  const d = { ...newDraft(['Gorodok_RAAS_v1']), layer: 'Yehorivka_RAAS_v1' };
+  assert.deepEqual(draftEntry(d), { entry: 'Yehorivka_RAAS_v1' });
+  d.ex = { 1: { faction: 'RGF', unit: 'Armored' }, 2: { faction: '*', unit: 'Mechanized' } };
+  assert.deepEqual(draftEntry(d), { entry: 'Yehorivka_RAAS_v1|RGF+Armored|+Mechanized' });
+  d.ex = { 1: { faction: 'RGF', unit: null }, 2: { faction: null, unit: null } };
+  assert.deepEqual(draftEntry(d), { hint: 'Exclude for both teams or neither.' });
+  d.ex = { 1: { faction: 'RGF', unit: null }, 2: { faction: '*', unit: null } };
+  assert.deepEqual(draftEntry(d), { hint: 'Pick a unit for team 2.' });
+  d.layer = 'Gorodok_RAAS_v1';
+  d.ex = { 1: { faction: null, unit: null }, 2: { faction: null, unit: null } };
+  assert.deepEqual(draftEntry(d), { hint: 'Already in the list.' });
+});
+
+test('listView buttons follow the entry count', () => {
+  const empty = listView(newDraft());
+  assert.match(empty.content, /No layers yet/);
+  assert.equal(find(empty, ':set').disabled, true);
+  assert.equal(find(empty, ':pop').disabled, true);
+  const full = listView(newDraft(Array.from({ length: 6 }, (_, i) => `L${i}`)), 'Saving failed');
+  assert.match(full.content, /^Saving failed\n/);
+  assert.match(full.content, /draft \(6\/6\)/);
+  assert.equal(find(full, ':add').disabled, true);
+  assert.ok(ids(full).every((id) => id.startsWith(`mvn:`)));
+});
+
+test('layerView: size menus, layer menu, limits', () => {
+  const d = { ...newDraft(), view: 'layer' };
+  const before = layerView(d, IDX);
+  assert.ok(before.components.length <= 5);
+  assert.equal(find(before, ':layer').disabled, true);
+  assert.equal(find(before, ':next').disabled, true);
+  d.map = 'Gorodok';
+  d.layer = 'Gorodok_RAAS_v1';
+  const after = layerView(d, IDX);
+  const mapMenu = find(after, ':map:medium');
+  assert.equal(mapMenu.placeholder, 'Medium (2)');
+  assert.deepEqual(mapMenu.options.filter((o) => o.default).map((o) => o.value), ['Gorodok']);
+  assert.deepEqual(find(after, ':layer').options.map((o) => [o.label, o.default]), [['RAAS v1', true]]);
+  assert.equal(find(after, ':next').disabled, false);
+});
+
+test('excludeView: unit menus depend on the faction', () => {
+  const d = { ...newDraft(), view: 'exclude', map: 'Gorodok', layer: 'Gorodok_RAAS_v1' };
+  let v = excludeView(d, IDX);
+  assert.equal(v.components.length, 5);
+  assert.deepEqual(find(v, ':t2f').options.map((o) => o.value), ['__none', '__all', 'CAF', 'RGF']);
+  assert.equal(find(v, ':t1u').disabled, true);
+  assert.equal(find(v, ':take').disabled, false);
+  d.ex[1] = { faction: 'CAF', unit: null };
+  v = excludeView(d, IDX);
+  assert.deepEqual(find(v, ':t1u').options.map((o) => o.value), ['__whole', 'CombinedArms', 'Armored', 'Motorized']);
+  assert.equal(find(v, ':take').disabled, true);
+  assert.match(v.content, /Exclude for both teams or neither/);
+  d.ex[2] = { faction: '*', unit: null };
+  assert.deepEqual(find(excludeView(d, IDX), ':t2u').options.map((o) => o.value), ['CombinedArms', 'Armored', 'Motorized', 'AirAssault']);
 });
 
 test('buildLayerIndex: first source wins', () => {
