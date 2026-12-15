@@ -234,6 +234,30 @@ test('excludeView: unit menus depend on the faction', () => {
   assert.deepEqual(find(excludeView(d, IDX), ':t2u').options.map((o) => o.value), ['CombinedArms', 'Armored', 'Motorized', 'AirAssault']);
 });
 
+test('excludeView labels every option with its team', () => {
+  const d = { ...newDraft(), view: 'exclude', map: 'Gorodok', layer: 'Gorodok_RAAS_v1' };
+  d.ex[1] = { faction: 'CAF', unit: null };
+  const v = excludeView(d, IDX);
+  for (const team of [1, 2]) {
+    for (const kind of ['f', 'u']) {
+      const menu = find(v, `:t${team}${kind}`);
+      assert.ok(menu.options.every((o) => o.label.startsWith(`Team ${team}: `)), `${menu.custom_id}: ${menu.options.map((o) => o.label)}`);
+    }
+  }
+});
+
+test('layer options carry the layer ID, so equal labels stay apart', () => {
+  const d = { ...newDraft(), view: 'layer', map: 'Gorodok' };
+  assert.deepEqual(find(layerView(d, IDX), ':layer').options.map((o) => o.description), ['Gorodok_RAAS_v1']);
+});
+
+test("Jensen's Range lobby layers are not pickable", () => {
+  const idx = buildLayerIndex([[
+    { rawName: 'JensensLobby', mapName: 'Combat Outpost Summit', mapId: 'JesensRange_Geo_CoopLobby', gamemode: 'Lobby', factions: [] }
+  ]]);
+  assert.deepEqual(mapsBySize(idx), { small: [], medium: [], large: [] });
+});
+
 test('buildLayerIndex: first source wins', () => {
   const idx = buildLayerIndex([
     [{ rawName: 'A_v1', factions: [{ factionId: 'X', availableOnTeams: [1] }] }],
@@ -250,6 +274,8 @@ test('plugin contract', () => {
     'database',
     'discordClient',
     'layerSources',
+    'layerVotingLowPlayersPath',
+    'layerVotingNightPath',
     'layerVotingPath'
   ]);
 });
@@ -816,6 +842,48 @@ for (const mode of ['sftp', 'ftp']) {
     assert.ok(missing.channel.sent.some((m) => m.includes(`on the ${mode.toUpperCase()} server`)));
   });
 }
+
+// Squad votes from LayerVotingLowPlayers.cfg while few players are on, so the list goes into both files.
+const LOW = 'Sumari_Seed_v1\nAlBasrah_AAS_v1\n';
+const lowFile = (text = LOW) => {
+  const p = path.join(fs.mkdtempSync(path.join(TMP, 'low-')), 'LayerVotingLowPlayers.cfg');
+  if (text !== null) fs.writeFileSync(p, text);
+  return p;
+};
+
+test('low players and night file: backed up, written, restored, one reload each', async (t) => {
+  const low = lowFile();
+  const night = lowFile('Narva_RAAS_v1\r\n');
+  const env = await makeEnv({ extra: { layerVotingLowPlayersPath: low, layerVotingNightPath: night } });
+  t.after(() => env.plugin.unmount());
+  assert.equal(Buffer.from(env.row().lowBackup.b64, 'base64').toString(), LOW);
+  await setVia(env, ['Gorodok_RAAS_v1']);
+  assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\n`);
+  assert.equal(fs.readFileSync(low, 'utf8'), `${MARKER}\nGorodok_RAAS_v1\n`); // own line ending
+  assert.equal(fs.readFileSync(night, 'utf8'), `${MARKER}\r\nGorodok_RAAS_v1\r\n`);
+  assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
+  await env.plugin.onRoundEnded();
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(fs.readFileSync(low, 'utf8'), LOW);
+  assert.equal(fs.readFileSync(night, 'utf8'), 'Narva_RAAS_v1\r\n');
+  assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig', 'AdminReloadServerConfig']);
+  const status = interaction('status');
+  await env.plugin.onInteraction(status);
+  assert.match(text(status), /Backup LayerVotingLowPlayers\.cfg:\*\* present/);
+  assert.match(text(status), /Backup LayerVotingNight\.cfg:\*\* present/);
+});
+
+test('low players file missing: set is refused and names the file', async (t) => {
+  const low = lowFile(null);
+  const env = await makeEnv({ extra: { layerVotingLowPlayersPath: low } });
+  t.after(() => env.plugin.unmount());
+  assert.ok(env.channel.sent.some((m) => m.includes('No backup of LayerVotingLowPlayers.cfg') && m.includes(low)));
+  const c = await setVia(env, ['Gorodok_RAAS_v1']);
+  assert.match(text(c), /no backup of LayerVotingLowPlayers\.cfg/);
+  assert.equal(env.file(), ORIGINAL);
+  assert.deepEqual(env.rcon.calls, []);
+});
 
 test('sftp: a write that silently came out short is undone and not reloaded', async (t) => {
   const env = await makeEnv({ mode: 'sftp' });
