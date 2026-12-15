@@ -527,7 +527,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   async onPickerClick(interaction) {
     const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
     if (!this.isAdmin(interaction.member)) return ephemeral(NOT_ALLOWED_TEXT);
-    const [, token, action, arg] = interaction.customId.split(':');
+    const [, token, action] = interaction.customId.split(':');
     const draft = this.drafts.get(interaction.user.id);
     if (!draft || draft.token !== token || Date.now() - draft.touchedAt > DRAFT_TTL) return ephemeral(EXPIRED_TEXT);
     if (draft.busy) return ephemeral(BUSY_TEXT);
@@ -545,11 +545,37 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.drafts.delete(interaction.user.id);
       return interaction.update({ content: 'Cancelled.', components: [] });
     }
-    return this.pickerScreen(interaction, draft, action, arg);
+    return this.pickerScreen(interaction, draft, action);
   }
 
   // Screen actions of the map/layer and exclusion screens.
-  async pickerScreen() {}
+  async pickerScreen(interaction, draft, action) {
+    const value = interaction.values?.[0];
+    const side = /^t([12])([fu])$/.exec(action);
+    if (action === 'map') {
+      Object.assign(draft, { map: value, layer: null, ex: newDraft().ex });
+    } else if (action === 'layer') {
+      if (value !== NONE) Object.assign(draft, { layer: value, ex: newDraft().ex });
+    } else if (action === 'next' && draft.layer) {
+      draft.view = 'exclude';
+    } else if (action === 'back') {
+      draft.view = draft.view === 'exclude' ? 'layer' : 'list';
+    } else if (side && side[2] === 'f') {
+      draft.ex[side[1]] = { faction: value === NONE ? null : value === ALL ? '*' : value, unit: null };
+    } else if (side) {
+      draft.ex[side[1]].unit = value === WHOLE || value === NONE ? null : value;
+    } else if (action === 'take') {
+      const result = draftEntry(draft);
+      if (result.entry) {
+        draft.entries.push(result.entry);
+        draft.view = 'list';
+      }
+    } else {
+      return; // unknown action: ignore
+    }
+    const views = { list: () => listView(draft), layer: () => layerView(draft, this.layers), exclude: () => excludeView(draft, this.layers) };
+    await interaction.update(views[draft.view]());
+  }
 
   async pickerSet(interaction, draft) {
     draft.busy = true; // before the first await, so a second click sees it

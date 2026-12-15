@@ -564,6 +564,58 @@ test('Set errors keep the draft: invalid entry, lock', async (t) => {
   assert.equal(env.file(), ORIGINAL);
 });
 
+async function picker(env) {
+  await env.plugin.onInteraction(interaction('set'));
+  return async (action, values = []) => {
+    const c = click(`mvn:${tokenOf(env)}:${action}`, values);
+    await env.plugin.onInteraction(c);
+    return c.log.at(-1).payload;
+  };
+}
+
+test('picker: add a layer with exclusions end to end', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  const go = await picker(env);
+  assert.match((await go('add')).content, /Add layer 1\/6/);
+  await go('map:medium', ['Gorodok']);
+  await go('layer', ['Gorodok_RAAS_v1']);
+  assert.match((await go('next')).content, /Gorodok_RAAS_v1 – exclusions/);
+  await go('t1f', ['CAF']);
+  await go('t1u', ['Armored']);
+  const oneSided = await go('take');
+  assert.match(oneSided.content, /Exclude for both teams or neither/);
+  await go('t2f', ['__all']);
+  await go('t2u', ['AirAssault']);
+  const list = await go('take');
+  assert.match(list.content, /1\. `Gorodok_RAAS_v1\|CAF\+Armored\|\+AirAssault`/);
+  await go('add');
+  await go('map:medium', ['Al Basrah']);
+  await go('layer', ['AlBasrah_AAS_v1']);
+  await go('next');
+  await go('take');
+  const set = click(`mvn:${tokenOf(env)}:set`);
+  await env.plugin.onInteraction(set);
+  assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1|CAF+Armored|+AirAssault\r\nAlBasrah_AAS_v1\r\n`);
+});
+
+test('picker: back keeps map and layer, map change clears them', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  const go = await picker(env);
+  await go('add');
+  await go('map:medium', ['Gorodok']);
+  await go('layer', ['Gorodok_RAAS_v1']);
+  await go('next');
+  await go('t1f', ['CAF']);
+  await go('back');
+  const d = env.plugin.drafts.get('u1');
+  assert.deepEqual([d.view, d.map, d.layer], ['layer', 'Gorodok', 'Gorodok_RAAS_v1']);
+  await go('map:medium', ['Al Basrah']);
+  assert.deepEqual([d.layer, d.ex[1].faction], [null, null]);
+  assert.match((await go('back')).content, /No layers yet/);
+});
+
 test('set rejections', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());

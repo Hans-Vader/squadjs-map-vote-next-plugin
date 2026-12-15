@@ -54,17 +54,22 @@ Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms
 
 ## Commands
 
-- `/nextvote set` – sets the list for the next vote: up to 6 layers, each with three fields that all
-  autocomplete from the layer source.
-  - `layerN` – the layer ID (`Gorodok_RAAS_v1`). Only `layer1` is required; add as many layers as the vote should
-    offer. The vote shows at most `LayerOptionsNumber` (2–6) from `VoteConfig.cfg`.
-  - `layerN_exclude_team1`, `layerN_exclude_team2` – optional, what team 1 / team 2 must not get: a faction
-    (`CAF`), a faction's unit (`CAF+Armored`: only that unit) or a unit for every faction of the team (`+Armored`).
-    Squad's file only knows exclusions, so this cannot force a faction or unit. Fill both or neither: an exclusion
-    for one team alone is not supported.
+- `/nextvote set` – opens a picker, visible only to you, for the list of the next vote (up to 6 layers; the vote
+  shows at most `LayerOptionsNumber`, 2–6, from `VoteConfig.cfg`). Nothing is written until you press **Set**.
+  - **List:** the draft with *Add layer*, *Remove last*, *Set* and *Cancel*. If a list is active, the draft starts
+    with it, so you can change one layer without picking the others again.
+  - **Add layer, screen 1:** maps in three menus by size – Small (< 3 km), Medium (3–4.5 km), Large (≥ 4.5 km); a
+    map's size is its largest layer – then the layer of that map (e.g. `RAAS v1`). Training, Jensen's Range and
+    Tutorial layers are not offered.
+  - **Add layer, screen 2 (optional exclusions):** per team a faction menu (*No exclusion*, *All factions*, or a
+    faction) and a unit menu. A faction alone excludes it (`CAF`), a faction with a unit excludes only that unit
+    (`CAF+Armored`), *All factions* with a unit excludes that unit for every faction of the team (`+Armored`).
+    Squad's file only knows exclusions, so this cannot force a faction or unit. Exclude for both teams or neither:
+    an exclusion for one team alone is not supported.
 
-  The plugin writes `Layer` or `Layer|Team1|Team2` (e.g. `Gorodok_RAAS_v1|RGF+Armored|+Mechanized`). Invalid
-  entries are all reported at once, and nothing is set. Running `set` again replaces the list.
+  The plugin writes `Layer` or `Layer|Team1|Team2` (e.g. `Gorodok_RAAS_v1|RGF+Armored|+Mechanized`) and checks every
+  entry against the layer source again on Set. A draft lives in memory: it expires 10 minutes after the last click
+  and does not survive a SquadJS restart. Running `set` again starts a new draft; older picker messages stop working.
 - `/nextvote status` – phase, active list, backup, last sync.
 - `/nextvote reset` – discards the list and restores the default list. Works during the vote too.
 
