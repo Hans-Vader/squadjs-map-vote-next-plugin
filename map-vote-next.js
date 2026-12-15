@@ -15,9 +15,9 @@ const STALE_AFTER = 2.5 * 3600e3;
 const LOCK_FOR = 10 * 60e3; // vote lock falls off by itself if NEW_GAME is missed
 const RETRY_EVERY = 60e3;
 const RELOAD = 'AdminReloadServerConfig';
-// Three fields per layer (layer, exclude team 1, exclude team 2), Discord allows 25 per subcommand.
-// Only layer1 is required, so the admin picks the count.
-const LAYER_FIELDS = 8;
+// The vote shows at most 6 layers (VoteConfig.cfg LayerOptionsNumber 2–6). Three fields per layer (layer,
+// exclude team 1, exclude team 2) stay within Discord's 25 per subcommand. Only layer1 is required.
+const LAYER_FIELDS = 6;
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
   '⏳ Vote in progress: `/nextvote set` is locked until the next round starts. `/nextvote reset` still works.';

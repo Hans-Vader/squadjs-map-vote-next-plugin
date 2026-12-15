@@ -54,7 +54,7 @@ Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms
 
 ## Commands
 
-- `/nextvote set` – sets the list for the next vote: up to 8 layers, each with three fields that all
+- `/nextvote set` – sets the list for the next vote: up to 6 layers, each with three fields that all
   autocomplete from the layer source.
   - `layerN` – the layer ID (`Gorodok_RAAS_v1`). Only `layer1` is required; add as many layers as the vote should
     offer. The vote shows at most `LayerOptionsNumber` (2–6) from `VoteConfig.cfg`.

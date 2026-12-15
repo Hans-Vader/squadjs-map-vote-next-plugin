@@ -375,18 +375,18 @@ function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', 
 }
 const text = (i) => i.log.map((e) => (typeof e.payload === 'string' ? e.payload : e.payload?.content ?? '')).join('\n');
 
-test('registers /nextvote with 8 layers, two exclude fields each, only layer1 required', async (t) => {
+test('registers /nextvote with 6 layers, two exclude fields each, only layer1 required', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   const [{ data, guildId }] = env.client.created;
   assert.equal(guildId, 'guild');
   assert.equal(data.name, 'nextvote');
   const set = data.options.find((o) => o.name === 'set');
-  assert.equal(set.options.length, 24);
+  assert.equal(set.options.length, 18);
   assert.deepEqual(set.options.slice(0, 4).map((o) => o.name), ['layer1', 'layer1_exclude_team1', 'layer1_exclude_team2', 'layer2']);
-  assert.equal(set.options.at(-1).name, 'layer8_exclude_team2');
+  assert.equal(set.options.at(-1).name, 'layer6_exclude_team2');
   assert.ok(set.options.every((o) => o.autocomplete && o.description.length <= 100 && o.name.length <= 32));
-  assert.deepEqual(set.options.map((o) => o.required), [true, ...Array(23).fill(false)]);
+  assert.deepEqual(set.options.map((o) => o.required), [true, ...Array(17).fill(false)]);
 });
 
 test('registers after ready', async (t) => {
@@ -592,9 +592,9 @@ test('wrong faction error names only the affected team', () => {
 test('error reply stays within 2000 characters', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  const long = 'x'.repeat(90);
+  const long = 'x'.repeat(200);
   const values = Object.fromEntries(
-    Array.from({ length: 8 }, (_, i) => [
+    Array.from({ length: 6 }, (_, i) => [
       [`layer${i + 1}`, `Nope_${i}_${long}`],
       [`layer${i + 1}_exclude_team1`, long],
       [`layer${i + 1}_exclude_team2`, long]
