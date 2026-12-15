@@ -14,7 +14,9 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
 - **A normal `LayerVoting.cfg`** on the server. It is backed up on first start and serves as the default list.
 - **`LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg`:** Squad votes from these instead of `LayerVoting.cfg` while
   few players are on or at night. The plugin looks for them in the folder of `layerVotingPath`; each one it finds gets
-  the list too and is backed up and restored like `LayerVoting.cfg`. A missing one is skipped and never created.
+  the list too and is backed up and restored like `LayerVoting.cfg`. A missing one is skipped and never created; if
+  you delete one, its backup is dropped too. An empty one that was never backed up counts as a placeholder and is
+  left alone.
 - **Discord bot** invited with the `applications.commands` scope (in addition to `bot`). Without this scope
   `/nextvote` does not show up.
 - **SquadJS** (current `master`, Node ≥ 20, discord.js ≥ 14.17) with a `sequelize` connector (e.g. `sqlite`) and the
@@ -87,7 +89,8 @@ Everything below about `LayerVoting.cfg` applies to each of these files that exi
 - **Backup:** Every `LayerVoting.cfg` the plugin reads that it did not write becomes the new backup, i.e. on first
   start and right before every `set`. Files written by the plugin start with the line
   `// MapVoteNext: written by SquadJS plugin, restored after the next vote`. An empty file or a truncated copy
-  (aborted write) never becomes the backup; it gets rewritten.
+  (aborted write) never becomes the backup; it gets rewritten. A file that is the start of the backup counts as
+  truncated only after a failed write; otherwise you deleted lines at the end and that becomes the backup.
 - **Every write is verified:** The plugin reads the file back and compares it. With SFTP an upload can end
   "successfully" even though the server rejected it halfway (quota, full disk). If the file differs, the plugin
   writes back the previous version, sends no reload and retries every 60 s.
@@ -95,8 +98,8 @@ Everything below about `LayerVoting.cfg` applies to each of these files that exi
   vote their latest version comes back.
 - **Without an active list the plugin does not touch the file.**
 - **Lock:** Between round end and the start of the next round the vote runs, and `set` is locked. The lock lifts by
-  itself at most 10 minutes after round end. If SquadJS missed the round start but the next round is already
-  running, the default list comes back then.
+  itself at most 10 minutes after round end. If SquadJS missed the round start, the plugin then checks every 60 s
+  whether the next round is running and brings the default list back as soon as it is.
 - **Database unreadable on start:** The plugin reports this in the channel, locks `set` and `reset` and retries
   every 60 s. That way it never overwrites the stored backup with an empty state.
 - **List not applied:** If the file could not be written or reloaded before round end (SFTP/RCON down), the plugin

@@ -414,11 +414,6 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async prepareToMount() {
     await super.prepareToMount();
-    try {
-      await this.db(() => this.model.sync());
-    } catch (err) {
-      this.verbose(1, `Database sync failed: ${err.message}`);
-    }
     await this.loadLayers().catch((err) => this.verbose(1, `Loading layers failed: ${err.message}`));
     const client = this.options.discordClient;
     const register = () =>
@@ -625,9 +620,18 @@ export default class MapVoteNext extends DiscordBasePlugin {
       }
     }
     if (!this.state.backup) return '❌ Nothing set, no backup of LayerVoting.cfg.';
+    // Fresh matchStartTime for the round fingerprint. SquadJS swallows RCON errors here, and the cached value can
+    // still be the previous round's, so only an answer that arrived now counts; otherwise the age rule applies.
+    let fresh = false;
+    const onInfo = () => (fresh = true);
+    this.server.once('UPDATED_SERVER_INFORMATION', onInfo);
     try {
-      await this.server.updateServerInformation(); // fresh matchStartTime for the round fingerprint
-    } catch {}
+      await this.server.updateServerInformation();
+    } catch {
+    } finally {
+      this.server.removeListener('UPDATED_SERVER_INFORMATION', onInfo);
+    }
+    const start = this.server.matchStartTime?.getTime();
     const setterName = interaction.member?.displayName ?? interaction.user.username;
     const previous = this.state.list;
     this.state.list = {
@@ -635,7 +639,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       setterId: interaction.user.id,
       setterName,
       setAt: Date.now(),
-      matchStart: Number.isFinite(this.server.matchStartTime?.getTime()) ? this.server.matchStartTime.getTime() : null,
+      matchStart: fresh && Number.isFinite(start) ? start : null,
       applied: false,
       roundEndedAt: null
     };
@@ -684,7 +688,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       lines.push(`**Last sync:** ${this.lastSync.ok ? 'ok' : `failed (${this.lastSync.error})`}, ${ts(this.lastSync.at)}`);
     }
     if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
-    await interaction.reply({ content: clipLines(lines) });
+    await interaction.reply({ content: clipLines(lines), allowedMentions: { parse: [] } });
   }
 
   async cmdReset(interaction) {
@@ -753,7 +757,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async notify(text) {
     try {
-      await this.sendDiscordMessage(clipLines(text.split('\n')));
+      // Only <@user> pings: an admin's display name must not reach @everyone, @here or roles.
+      await this.sendDiscordMessage({ content: clipLines(text.split('\n')), allowedMentions: { parse: ['users'] } });
     } catch (err) {
       this.verbose(1, `Discord message failed: ${err.message}`);
     }
@@ -799,9 +804,15 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return FILES.map((f) => ({ ...f, path: f.optional ? dir + f.name : main }));
   }
 
-  // An optional file the server does not have and we never backed up: left alone, never created.
+  // An optional file the server does not have is left alone and never created; a deleted one also loses its backup,
+  // so a restore does not bring it back. An empty one never backed up is a placeholder and is left alone too.
   absent(f, current) {
-    return f.optional && current === null && !this.state[f.key];
+    if (!f.optional) return false;
+    if (current === null) {
+      this.state[f.key] = null;
+      return true;
+    }
+    return !this.state[f.key] && Buffer.isBuffer(current) && !current.toString().trim();
   }
 
   // Path plus transport, so a "missing" report says where the plugin looked.
@@ -840,17 +851,25 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   // Reads the file back: SFTP put() resolves although the server rejected the write (ssh2 1.17 drops the error).
+  // A failed write may leave a cut-off copy; `torn` remembers that (also across restarts) for looksTruncated().
   async writeFile(f, buf) {
     const file = f.path;
-    await this.transport({
-      sftp: (c) => c.put(buf, file),
-      ftp: (c) => c.uploadFrom(Readable.from([buf]), file),
-      fs: () => fs.promises.writeFile(file, buf)
-    });
-    const written = await this.readFile(f);
-    if (!written || !written.equals(buf)) {
-      throw new Error(`${f.name} not fully written (${written?.length ?? 0} of ${buf.length} bytes)`);
+    try {
+      await this.transport({
+        sftp: (c) => c.put(buf, file),
+        ftp: (c) => c.uploadFrom(Readable.from([buf]), file),
+        fs: () => fs.promises.writeFile(file, buf)
+      });
+      const written = await this.readFile(f);
+      if (!written || !written.equals(buf)) {
+        throw new Error(`${f.name} not fully written (${written?.length ?? 0} of ${buf.length} bytes)`);
+      }
+    } catch (err) {
+      (this.state.torn ??= {})[f.key] = true;
+      await this.saveSafe();
+      throw err;
     }
+    delete this.state.torn?.[f.key];
   }
 
   async reload() {
@@ -866,6 +885,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   // Writes truncate first, so a failed write leaves an empty file or a cut-off copy of what we were writing.
+  // A cut-off list keeps (part of) the marker; a cut-off restore is a prefix of the backup, but only counts as one
+  // after a failed write: otherwise the operator just deleted lines at the end.
   // ponytail: prefix check instead of temp file + rename; SFTP/FTP rename-over semantics differ per host.
   looksTruncated(f, buf) {
     const text = buf.toString();
@@ -873,7 +894,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return (
       !text.trim() ||
       MARKER.startsWith(text) ||
-      Boolean(backup && buf.length < backup.length && buf.equals(backup.subarray(0, buf.length)))
+      Boolean(this.state.torn?.[f.key] && backup && buf.length < backup.length && buf.equals(backup.subarray(0, buf.length)))
     );
   }
 
@@ -896,32 +917,32 @@ export default class MapVoteNext extends DiscordBasePlugin {
       return;
     }
     if (list.roundEndedAt) return; // vote running: wait for NEW_GAME
-    let wrote = false;
+    const written = [];
     for (const f of this.files()) {
       const current = await this.readFile(f);
       if (this.absent(f, current)) continue;
       if (current && !isMarked(current)) this.takeBackup(f, current);
       const wanted = renderList(list.entries, this.backupBuf(f));
       if (current && current.equals(wanted)) continue;
+      const previous = current && !this.looksTruncated(f, current) ? current : this.backupBuf(f);
       try {
         await this.writeFile(f, wanted);
       } catch (err) {
-        // Put the previous file back so the server never votes on a half-written list; no reload either way.
-        const previous = current && !this.looksTruncated(f, current) ? current : this.backupBuf(f);
-        if (previous) await this.writeFile(f, previous).catch(() => {});
+        // Put every file of this pass back so the server never votes on a half-written list; no reload either way.
+        for (const w of [...written, { f, previous }]) if (w.previous) await this.writeFile(w.f, w.previous).catch(() => {});
         throw err;
       }
-      wrote = true;
+      written.push({ f, previous });
     }
-    if (wrote || !list.applied) {
+    if (written.length || !list.applied) {
       await this.reload();
       list.applied = true;
     }
     await this.saveSafe();
   }
 
+  // Reloads even when nothing was written: a reload that failed after the files went back must be retried.
   async restoreFiles() {
-    let wrote = false;
     const unbacked = [];
     for (const f of this.files()) {
       const current = await this.readFile(f);
@@ -933,9 +954,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
         continue;
       }
       await this.writeFile(f, backup);
-      wrote = true;
     }
-    if (wrote) await this.reload();
+    await this.reload();
     if (unbacked.length) throw new Error(`no backup, ${unbacked.join(' and ')} stays as it is`);
   }
 
@@ -987,12 +1007,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   // NEW_GAME can be missed (stalled log reader, map path the log regex does not match).
   // When the lock falls off, a newer match start means the next round is running: finish ours.
+  // Until SquadJS reports that newer start, check again every RETRY_EVERY.
   async checkRoundOver() {
     clearTimeout(this.lockTimer);
     this.lockTimer = null;
     const list = this.state.list;
-    const start = this.server.matchStartTime?.getTime();
-    if (list?.roundEndedAt && !list.done && start > list.roundEndedAt) await this.finishRound();
+    if (!list?.roundEndedAt || list.done) return;
+    if (this.server.matchStartTime?.getTime() > list.roundEndedAt) return this.finishRound();
+    this.lockTimer = setTimeout(() => this.enqueue(() => this.checkRoundOver()), RETRY_EVERY);
   }
 
   onRoundEnded() {
@@ -1056,6 +1078,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async recover() {
     try {
+      await this.db(() => this.model.sync()); // here, not in prepareToMount, so the retry also creates a missing table
       await this.loadState();
     } catch (err) {
       // Never run on an empty state: set/reset would overwrite the stored backup and list.
@@ -1093,7 +1116,11 @@ export default class MapVoteNext extends DiscordBasePlugin {
     let taken = false;
     for (const f of this.files()) {
       const current = await this.readFile(f).catch((err) => err);
-      if (this.absent(f, current)) continue;
+      const had = Boolean(this.state[f.key]);
+      if (this.absent(f, current)) {
+        taken ||= had; // a deleted optional file dropped its backup
+        continue;
+      }
       if (Buffer.isBuffer(current) && !isMarked(current) && this.takeBackup(f, current)) {
         taken = true;
       } else if (!this.state[f.key]) {

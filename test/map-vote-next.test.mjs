@@ -304,7 +304,11 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
     matchStartTime: new Date(T0),
     nextLayerToBeVoted: true,
     rcon,
-    updateServerInformation: async () => {}
+    infoFails: false,
+    // like SquadJS: errors are swallowed, only a good answer emits the event
+    async updateServerInformation() {
+      if (!this.infoFails) this.emit('UPDATED_SERVER_INFORMATION', {});
+    }
   });
   const rows = new Map(state ? [[1, JSON.stringify(state)]] : []);
   const db = {
@@ -323,7 +327,7 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
       }
     })
   };
-  const channel = { id: 'chan', guildId: 'guild', sent: [], send: async (m) => { channel.sent.push(typeof m === 'string' ? m : m.content); } };
+  const channel = { id: 'chan', guildId: 'guild', sent: [], raw: [], send: async (m) => { channel.raw.push(m); channel.sent.push(typeof m === 'string' ? m : m.content); } };
   const client = Object.assign(new EventEmitter(), {
     created: [],
     isReady: () => ready,
@@ -728,7 +732,7 @@ test('a cut-off marker line is not taken as backup', async (t) => {
 });
 
 test('a cut-off restore is rewritten, not taken as backup', async (t) => {
-  const env = await makeEnv({ file: 'Gorodok_RAAS_v1\r\n', state: { backup: backupOf(ORIGINAL), list: listOf({ done: true }) } });
+  const env = await makeEnv({ file: 'Gorodok_RAAS_v1\r\n', state: { backup: backupOf(ORIGINAL), torn: { backup: true }, list: listOf({ done: true }) } });
   t.after(() => env.plugin.unmount());
   assert.equal(env.file(), ORIGINAL);
   assert.equal(backupText(env), ORIGINAL);
@@ -935,4 +939,114 @@ test('sftp keepalive is on, config values win', async (t) => {
   const own = await makeEnv({ mode: 'sftp', sftp: { keepaliveInterval: 5000 } });
   t.after(() => own.plugin.unmount());
   assert.equal(sftpStub.calls.at(-1).keepaliveInterval, 5000);
+});
+
+// ---- code review 2026-12-15 ----
+
+test('lines the operator deleted at the end stay deleted', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL) } });
+  t.after(() => env.plugin.unmount());
+  fs.writeFileSync(env.filePath, 'Gorodok_RAAS_v1\r\n'); // prefix of the backup, no failed write before
+  await setVia(env, ['AlBasrah_AAS_v1']);
+  await env.plugin.onRoundEnded();
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), 'Gorodok_RAAS_v1\r\n');
+  assert.equal(backupText(env), 'Gorodok_RAAS_v1\r\n');
+});
+
+test('a reload that failed after the restore is retried', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  env.rcon.failNext = 1;
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), ORIGINAL);
+  const reloads = env.rcon.calls.length;
+  assert.equal(await env.plugin.runSync(), true);
+  assert.equal(env.rcon.calls.length, reloads + 1);
+  assert.equal(env.row().list, null);
+});
+
+test('a deleted night file loses its backup and is not created again', async (t) => {
+  const filePath = folderWith({ 'LayerVotingNight.cfg': NIGHT });
+  const env = await makeEnv({ filePath });
+  t.after(() => env.plugin.unmount());
+  fs.rmSync(path.join(path.dirname(filePath), 'LayerVotingNight.cfg'));
+  await setVia(env, ['Gorodok_RAAS_v1']);
+  await env.plugin.onRoundEnded();
+  await env.plugin.onNewGame();
+  assert.equal(fs.existsSync(path.join(path.dirname(filePath), 'LayerVotingNight.cfg')), false);
+  assert.equal(env.row().nightBackup, null);
+});
+
+test('an empty night file without backup is left alone and does not block set', async (t) => {
+  const filePath = folderWith({ 'LayerVotingNight.cfg': '' });
+  const env = await makeEnv({ filePath });
+  t.after(() => env.plugin.unmount());
+  assert.ok(!env.channel.sent.some((m) => m.includes('No backup')));
+  const c = await setVia(env, ['Gorodok_RAAS_v1']);
+  assert.equal(last(c), 'Set.');
+  assert.equal(sibling(env, 'LayerVotingNight.cfg'), '');
+});
+
+test('missed NEW_GAME: keeps checking until the next match start shows up', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf() } });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  await env.plugin.enqueue(() => env.plugin.checkRoundOver()); // match start still old
+  assert.notEqual(env.plugin.lockTimer, null);
+  env.server.matchStartTime = new Date(Date.now() + 1000);
+  await env.plugin.enqueue(() => env.plugin.checkRoundOver());
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.plugin.lockTimer, null);
+});
+
+test('a missing state table is created on the retry', async (t) => {
+  const env = await makeEnv({ findFails: 1 });
+  t.after(() => env.plugin.unmount());
+  let synced = 0;
+  env.plugin.model.sync = async () => void synced++;
+  await env.plugin.enqueue(() => env.plugin.recover());
+  assert.equal(synced, 1);
+  assert.equal(env.plugin.loaded, true);
+});
+
+test('a failing second file puts the first one back too', async (t) => {
+  const filePath = folderWith({ 'LayerVotingNight.cfg': NIGHT });
+  const env = await makeEnv({ filePath });
+  t.after(() => env.plugin.unmount());
+  const write = env.plugin.writeFile.bind(env.plugin);
+  let failed = false;
+  env.plugin.writeFile = async (f, buf) => {
+    if (f.name === 'LayerVotingNight.cfg' && isMarked(buf) && !failed) {
+      failed = true;
+      throw new Error('quota');
+    }
+    return write(f, buf);
+  };
+  await setVia(env, ['Gorodok_RAAS_v1']);
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(sibling(env, 'LayerVotingNight.cfg'), NIGHT);
+  assert.deepEqual(env.rcon.calls, []);
+});
+
+test('no fresh server info: the round falls back to the age rule', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  env.server.infoFails = true;
+  env.server.matchStartTime = new Date(T0 - 3600e3); // cached start of the previous round
+  await setVia(env, ['Gorodok_RAAS_v1']);
+  assert.equal(env.row().list.matchStart, null);
+  await env.plugin.onRoundEnded();
+  assert.equal(typeof env.row().list.roundEndedAt, 'number'); // not discarded
+});
+
+test('names in messages cannot ping @everyone', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  await setVia(env, ['Gorodok_RAAS_v1']);
+  assert.deepEqual(env.channel.raw.at(-1).allowedMentions, { parse: ['users'] });
+  const s = interaction('status');
+  await env.plugin.onInteraction(s);
+  assert.deepEqual(s.log[0].payload.allowedMentions, { parse: [] });
 });
