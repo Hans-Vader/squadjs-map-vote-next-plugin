@@ -111,6 +111,7 @@ Everything below about `LayerVoting.cfg` applies to each of these files that exi
   meantime, the default list comes back. The plugin recognises the round by the match start time (5 minutes
   tolerance); if that is unknown, a list counts as stale after 2.5 hours.
 - **Warning:** If an admin has fixed the next layer, the vote may not happen. `set` and `status` point this out.
+  They ask the server with `ShowNextMap`, so mod layers count too; "Next map is not defined" is no warning.
 
 ## Multiple servers
 

@@ -655,7 +655,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       ...entries.map((e, i) => `${i + 1}. \`${e}\``),
       ok ? '✅ Active on the server.' : '⚠️ Not on the server yet, retrying every 60 s.'
     ];
-    if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
+    if (await this.nextLayerFixed()) lines.push(FIXED_WARNING);
     await this.notify(lines.join('\n'));
     return SET_TEXT;
   }
@@ -687,7 +687,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (this.lastSync) {
       lines.push(`**Last sync:** ${this.lastSync.ok ? 'ok' : `failed (${this.lastSync.error})`}, ${ts(this.lastSync.at)}`);
     }
-    if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
+    if (await this.nextLayerFixed()) lines.push(FIXED_WARNING);
     await interaction.reply({ content: clipLines(lines), allowedMentions: { parse: [] } });
   }
 
@@ -766,6 +766,23 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   locked() {
     return Date.now() < this.lockedUntil;
+  }
+
+  // Asks the server itself: SquadJS' nextLayerToBeVoted is also false for "Next map is not defined" (no next layer),
+  // and its nextLayer stays null for layers it doesn't know (mods). After the round ended the next layer is the
+  // vote's result, not an admin's. RCON errors mean no warning; capped at 2 s because status must answer Discord
+  // within 3 s.
+  async nextLayerFixed() {
+    if (this.locked()) return false;
+    let timer;
+    const response = await Promise.race([
+      this.server.rcon.execute('ShowNextMap'),
+      new Promise((resolve) => (timer = setTimeout(resolve, 2000, '')))
+    ])
+      .catch(() => '')
+      .finally(() => clearTimeout(timer));
+    const layer = String(response ?? '').match(/^Next level is [^,]*, layer is ([^,]*)/)?.[1].trim();
+    return !!layer && layer !== 'To be voted';
   }
 
   // ---- LayerVoting.cfg via the logReaderMode transport ----

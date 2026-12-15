@@ -294,7 +294,9 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   const rcon = {
     calls: [],
     failNext: rconFails,
+    nextMap: 'Next level is , layer is To be voted',
     async execute(c) {
+      if (c === 'ShowNextMap') return this.nextMap; // read-only, kept out of calls
       this.calls.push(c);
       if (this.failNext-- > 0) throw new Error('rcon down');
     }
@@ -302,7 +304,6 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   const server = Object.assign(new EventEmitter(), {
     options: { id: serverId, logReaderMode: mode, sftp: { host: 'h', username: 'u', password: 'p', ...sftp }, ftp: { host: 'h', user: 'u', password: 'p' } },
     matchStartTime: new Date(T0),
-    nextLayerToBeVoted: true,
     rcon,
     infoFails: false,
     // like SquadJS: errors are swallowed, only a good answer emits the event
@@ -675,9 +676,26 @@ test('set without backup on a marked file is refused', async (t) => {
 test('set warns when the next layer is fixed', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  env.server.nextLayerToBeVoted = false;
+  env.rcon.nextMap = 'Next level is Narva, layer is Narva_RAAS_v1';
   await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
   assert.match(env.channel.sent.at(-1), /fixed the next layer/);
+});
+
+test('no warning when no next layer is defined', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  env.rcon.nextMap = 'Next map is not defined';
+  await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
+  assert.doesNotMatch(env.channel.sent.at(-1), /fixed the next layer/);
+});
+
+test('warns for a mod layer SquadJS does not know', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  env.rcon.nextMap = 'Next level is Some Mod Map, layer is SMM_Mod_RAAS_v1, factions USA RGF';
+  const s = interaction('status');
+  await env.plugin.onInteraction(s);
+  assert.match(text(s), /fixed the next layer/);
 });
 
 test('status and reset during the lock', async (t) => {
