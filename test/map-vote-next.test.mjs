@@ -323,14 +323,14 @@ test('plugin contract', () => {
 const T0 = Date.now() - 20 * 60e3;
 const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
 
-async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, extra = {}, mode = 'tail', serverId = 1, sftp = {} } = {}) {
+async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, fetch: fetchFn, extra = {}, mode = 'tail', serverId = 1, sftp = {} } = {}) {
   filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
   const store = { sftp: sftpStub.files, ftp: ftpStub.files }[mode]; // remote file systems; tail = local disk
   if (file !== null) (store ? store.set(filePath, Buffer.from(file)) : fs.writeFileSync(filePath, file)); // file: null → no file
-  globalThis.fetch = async () => {
+  globalThis.fetch = fetchFn ?? (async () => {
     if (fetchFails) throw new Error('offline');
-    return { ok: true, json: async () => layersJson };
-  };
+    return new Response(JSON.stringify(layersJson));
+  });
   const rcon = {
     calls: [],
     failNext: rconFails,
@@ -776,6 +776,63 @@ test('layer source offline', async (t) => {
   const i = interaction('set');
   await env.plugin.onInteraction(i);
   assert.match(text(i), /Layer source/);
+});
+
+const layerOf = (rawName, factionId) => ({ rawName, factions: [{ factionId, availableOnTeams: [1] }] });
+const json = (v) => new Response(JSON.stringify(v));
+
+test('a failed layer source is retried and keeps its priority', async (t) => {
+  const down = new Set(['a']);
+  const calls = [];
+  const fetch = async (url) => {
+    calls.push(url);
+    if (down.has(url)) throw new Error('offline');
+    return json(url === 'a' ? [layerOf('X_v1', 'A')] : [layerOf('X_v1', 'B'), layerOf('Y_v1', 'B')]);
+  };
+  const env = await makeEnv({ fetch, extra: { layerSources: ['a', 'b', 'a'] } });
+  t.after(() => env.plugin.unmount());
+  const team1 = (key) => env.plugin.layers.get(key).teams[1][0];
+  assert.deepEqual(calls, ['a', 'b']); // duplicates dropped
+  assert.equal(team1('x_v1'), 'B');
+
+  down.clear();
+  await env.plugin.ensureLayers(); // within SOURCE_RETRY: no retry
+  assert.deepEqual(calls, ['a', 'b']);
+
+  env.plugin.layersTriedAt -= 61e3;
+  await env.plugin.ensureLayers(); // layers present → retry runs in the background
+  await env.plugin.layersLoading;
+  assert.deepEqual(calls, ['a', 'b', 'a']);
+  assert.equal(team1('x_v1'), 'A'); // first source wins, even when it came back later
+  assert.equal(team1('y_v1'), 'B');
+
+  env.plugin.layersTriedAt -= 61e3;
+  await env.plugin.ensureLayers(); // nothing missing → no fetch
+  assert.equal(calls.length, 3);
+});
+
+test('oversized layer sources are rejected without reading them whole', async (t) => {
+  let pulled = 0;
+  const fetch = async (url) => {
+    if (url === 'len') return new Response('[]', { headers: { 'content-length': String(33 * 1024 * 1024) } });
+    if (url === 'stream') {
+      return new Response(new ReadableStream({ pull: (c) => (pulled++ < 64 ? c.enqueue(new Uint8Array(1024 * 1024)) : c.close()) }));
+    }
+    return json([layerOf('X_v1', 'C')]);
+  };
+  const env = await makeEnv({ fetch, extra: { layerSources: ['len', 'stream', 'ok'] } });
+  t.after(() => env.plugin.unmount());
+  assert.deepEqual([...env.plugin.sourceIndexes.keys()], ['ok']);
+  assert.equal(env.plugin.layers.get('x_v1').teams[1][0], 'C');
+  assert.ok(pulled < 40, `pulled ${pulled} MB`);
+});
+
+test('at most 10 layer sources are fetched', async (t) => {
+  const calls = [];
+  const fetch = async (url) => (calls.push(url), json([]));
+  const env = await makeEnv({ fetch, extra: { layerSources: Array.from({ length: 12 }, (_, i) => `s${i}`) } });
+  t.after(() => env.plugin.unmount());
+  assert.deepEqual(calls, Array.from({ length: 10 }, (_, i) => `s${i}`));
 });
 
 test('handler errors never escape', async (t) => {

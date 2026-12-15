@@ -70,6 +70,10 @@ Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `f
 `availableOnTeams`. The plugin skips entries without these fields; factions without a team count for no team.
 Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms unit.
 
+Sources are loaded once at startup and kept in memory. A source that failed is retried at most every 60 s on the
+next `/nextvote set` (in the background, unless no source loaded at all). At most 10 sources are used; duplicates
+are dropped. A source larger than 32 MB is rejected.
+
 ## Commands
 
 - `/nextvote set` – opens a picker, visible only to you, for the list of the next vote (up to 6 layers; the vote

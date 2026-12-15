@@ -26,6 +26,9 @@ const SET_TEXT = 'Set.';
 const EXPIRED_TEXT = 'This picker expired, run /nextvote set again.';
 const BUSY_TEXT = 'Still working…';
 const NOT_ALLOWED_TEXT = '⛔ You are not allowed to use /nextvote.';
+const MAX_SOURCES = 10;
+const MAX_SOURCE_BYTES = 32 * 1024 * 1024; // the default layers.json is ~7 MB
+const SOURCE_RETRY = 60e3;
 const SOURCE_DOWN_TEXT = '⚠️ Layer source unreachable, nothing set. Please try again in a minute.';
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
@@ -96,6 +99,19 @@ export function buildLayerIndex(sources) {
     }
   }
   return index;
+}
+
+// Parses a fetch Response as JSON, but gives up once the body passes max bytes (also when Content-Length lies).
+async function readJsonCapped(res, max) {
+  if (Number(res.headers.get('content-length')) > max) throw new Error(`larger than ${max} bytes`);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body ?? []) {
+    size += chunk.length;
+    if (size > max) throw new Error(`larger than ${max} bytes`); // leaving the loop cancels the stream
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
 // '4.0x4.0 km' → 4 (larger side); abs() tolerates a sign typo upstream, 0 or unparseable → null.
@@ -406,7 +422,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
       },
       layerSources: {
         required: false,
-        description: 'URLs of layers.json files (SquadLayerList format). On equal rawName the first one wins.',
+        description:
+          `URLs of layers.json files (SquadLayerList format), at most ${MAX_SOURCES} of up to ` +
+          `${MAX_SOURCE_BYTES / 1024 / 1024} MB each. On equal rawName the first one wins.`,
         default: ['https://raw.githubusercontent.com/fantinodavide/SquadLayerList/main/layers.json']
       }
     };
@@ -424,6 +442,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (this.server.options.id == null) this.verbose(1, 'Server block has no "id", storing state under 0.');
     this.state = { backup: null, list: null };
     this.layers = new Map();
+    this.sources = [...new Set([].concat(this.options.layerSources ?? []))];
+    if (this.sources.length > MAX_SOURCES) {
+      this.verbose(1, `Only the first ${MAX_SOURCES} layer sources are used, ${this.sources.length - MAX_SOURCES} ignored.`);
+      this.sources.length = MAX_SOURCES;
+    }
+    this.sourceIndexes = new Map(); // url → buildLayerIndex of that source; missing = not loaded yet
+    this.layersLoading = null;
     this.drafts = new Map(); // userId → picker draft, in memory only
     this.queue = Promise.resolve();
     this.lockedUntil = 0;
@@ -468,27 +493,44 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   // ---- layer source ----
 
-  async loadLayers() {
+  // Fetches the sources that are still missing; one run at a time.
+  loadLayers() {
+    this.layersLoading ??= this.fetchSources().finally(() => (this.layersLoading = null));
+    return this.layersLoading;
+  }
+
+  async fetchSources() {
     this.layersTriedAt = Date.now();
-    const sources = [];
-    for (const url of [].concat(this.options.layerSources ?? [])) {
+    for (const url of this.sources) {
+      if (this.sourceIndexes.has(url)) continue;
       try {
         const res = await fetch(url, { signal: AbortSignal.timeout(15e3) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
+        const json = await readJsonCapped(res, MAX_SOURCE_BYTES);
         const maps = json?.Maps ?? json;
         if (!Array.isArray(maps)) throw new Error('no Maps array');
-        sources.push(maps);
+        this.sourceIndexes.set(url, buildLayerIndex([maps]));
       } catch (err) {
         this.verbose(1, `Layer source ${url} failed: ${err.message}`);
       }
     }
-    this.layers = buildLayerIndex(sources);
-    this.verbose(1, `${this.layers.size} layers loaded.`);
+    // merge in config order, so the first source wins even if it came back later
+    const layers = new Map();
+    for (const url of this.sources) {
+      for (const [key, layer] of this.sourceIndexes.get(url) ?? []) if (!layers.has(key)) layers.set(key, layer);
+    }
+    this.layers = layers;
+    this.verbose(1, `${layers.size} layers loaded from ${this.sourceIndexes.size}/${this.sources.length} sources.`);
   }
 
+  // Retries missing sources every SOURCE_RETRY. Waits only when there are no layers at all; otherwise the
+  // retry runs in the background, so a dead mod source does not stall every /nextvote.
   async ensureLayers() {
-    if (this.layers.size === 0 && Date.now() - this.layersTriedAt > 60e3) await this.loadLayers();
+    const missing = this.sourceIndexes.size < this.sources.length;
+    if (missing && !this.layersLoading && Date.now() - this.layersTriedAt > SOURCE_RETRY) {
+      this.loadLayers().catch((err) => this.verbose(1, `Loading layers failed: ${err.message}`));
+    }
+    if (this.layers.size === 0) await this.layersLoading;
   }
 
   // ---- Discord ----
