@@ -60,7 +60,7 @@ fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggestLayers, suggestSide, collectEntries, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView } = mod;
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView } = mod;
 
 const LAYERS = {
   Maps: [
@@ -131,30 +131,6 @@ test('sameRound uses 5 min tolerance, 2.5 h fallback', () => {
   assert.equal(sameRound({ matchStart: T, setAt: now - 3 * 3600e3 }, undefined), false);
 });
 
-test('suggest layers, and per team factions and +Unit', () => {
-  assert.deepEqual(suggestLayers('goro', IDX), [{ name: 'Gorodok_RAAS_v1', value: 'Gorodok_RAAS_v1' }]);
-  const values = (list) => list.map((s) => s.value);
-  assert.deepEqual(values(suggestSide('gorodok_raas_v1', 1, '', IDX)), ['CAF', '+CombinedArms', '+Armored', '+Motorized']);
-  assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 2, 'rg', IDX)), ['RGF']);
-  assert.deepEqual(suggestSide('Nope_v1', 1, '', IDX), []);
-  assert.deepEqual(suggestSide(null, 1, '', IDX), []);
-});
-
-test('collectEntries builds one entry per row', () => {
-  const get = (values) => (name) => values[name] ?? null;
-  assert.deepEqual(
-    collectEntries(get({ layer1: 'A_v1', layer2: ' B_v1 ', layer2_exclude_team1: 'CAF+Armored', layer2_exclude_team2: '+Mechanized' })),
-    { raw: ['A_v1', 'B_v1|CAF+Armored|+Mechanized'], errors: [] }
-  );
-  const { raw, errors } = collectEntries(
-    get({ layer1: 'A_v1|CAF|RGF', layer2: 'B_v1', layer2_exclude_team1: 'CAF', layer3_exclude_team2: 'RGF' })
-  );
-  assert.deepEqual(raw, []);
-  assert.match(errors[0], /only the layer ID here/);
-  assert.match(errors[1], /team 1 and team 2 together/);
-  assert.match(errors[2], /layer3: exclusion without a layer/);
-});
-
 test('validateEntries accepts unit exclusions per team', () => {
   assert.deepEqual(validateEntries(['gorodok_raas_v1|caf+armored|+airassault', 'Gorodok_RAAS_v1|CAF|RGF+CombinedArms'], IDX), {
     entries: ['Gorodok_RAAS_v1|CAF+Armored|+AirAssault', 'Gorodok_RAAS_v1|CAF|RGF+CombinedArms'],
@@ -168,13 +144,6 @@ test('validateEntries accepts unit exclusions per team', () => {
   assert.match(errors[1], /Support is not a unit of team 1/);
   assert.match(errors[2], /team 1 must be Faction, Faction\+Unit or \+Unit/);
   assert.match(errors[3], /team 1 must be/);
-});
-
-test('suggest units after +', () => {
-  const values = (list) => list.map((s) => s.value);
-  assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 1, 'caf+', IDX)), ['CAF+CombinedArms', 'CAF+Armored', 'CAF+Motorized']);
-  assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 2, '+air', IDX)), ['+AirAssault']);
-  assert.deepEqual(suggestSide('Gorodok_RAAS_v1', 1, 'RGF+', IDX), []); // RGF is not on team 1
 });
 
 test('parseSizeKm and sizeBucket', () => {
@@ -446,7 +415,7 @@ test('SQLITE_BUSY is retried', async (t) => {
 
 // ---- Discord ----
 
-function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', focused, throws = false } = {}) {
+function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', throws = false } = {}) {
   const log = [];
   const rec = (type) => async (payload) => {
     if (throws) throw new Error('Unknown interaction');
@@ -458,14 +427,8 @@ function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', 
     channelId,
     user: { id: 'u1', username: 'admin' },
     member: { displayName: 'Admin', roles: { cache: new Map(roles.map((r) => [r, {}])) } },
-    isChatInputCommand: () => focused === undefined,
-    isAutocomplete: () => focused !== undefined,
-    // focused: typed text of layer1, or { name, value } for another field
-    options: {
-      getSubcommand: () => sub,
-      getString: (n) => values[n] ?? null,
-      getFocused: () => (typeof focused === 'string' ? { name: 'layer1', value: focused } : focused)
-    },
+    isChatInputCommand: () => true,
+    options: { getSubcommand: () => sub, getString: (n) => values[n] ?? null },
     reply: rec('reply'),
     deferReply: rec('defer'),
     editReply: rec('edit'),
@@ -473,19 +436,37 @@ function interaction(sub, values = {}, { roles = ['admin'], channelId = 'chan', 
   };
 }
 const text = (i) => i.log.map((e) => (typeof e.payload === 'string' ? e.payload : e.payload?.content ?? '')).join('\n');
+// Component click on the picker message; `values` for selects.
+function click(customId, values = [], { roles = ['admin'], channelId = 'chan', userId = 'u1' } = {}) {
+  const i = interaction(null, {}, { roles, channelId });
+  i.user.id = userId;
+  return Object.assign(i, {
+    customId,
+    values,
+    isChatInputCommand: () => false,
+    update: async (p) => i.log.push({ type: 'update', payload: p }),
+    deferUpdate: async () => i.log.push({ type: 'deferUpdate' })
+  });
+}
+const tokenOf = (env, user = 'u1') => env.plugin.drafts.get(user).token;
+const last = (i) => i.log.at(-1).payload.content;
+// Opens the picker, puts `entries` into the draft, clicks Set; returns the Set click.
+async function setVia(env, entries) {
+  await env.plugin.onInteraction(interaction('set'));
+  env.plugin.drafts.get('u1').entries = entries;
+  const c = click(`mvn:${tokenOf(env)}:set`);
+  await env.plugin.onInteraction(c);
+  return c;
+}
 
-test('registers /nextvote with 6 layers, two exclude fields each, only layer1 required', async (t) => {
+test('registers /nextvote set without fields', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   const [{ data, guildId }] = env.client.created;
   assert.equal(guildId, 'guild');
   assert.equal(data.name, 'nextvote');
-  const set = data.options.find((o) => o.name === 'set');
-  assert.equal(set.options.length, 18);
-  assert.deepEqual(set.options.slice(0, 4).map((o) => o.name), ['layer1', 'layer1_exclude_team1', 'layer1_exclude_team2', 'layer2']);
-  assert.equal(set.options.at(-1).name, 'layer6_exclude_team2');
-  assert.ok(set.options.every((o) => o.autocomplete && o.description.length <= 100 && o.name.length <= 32));
-  assert.deepEqual(set.options.map((o) => o.required), [true, ...Array(17).fill(false)]);
+  assert.deepEqual(data.options.map((o) => o.name), ['set', 'status', 'reset']);
+  assert.equal(data.options[0].options, undefined);
 });
 
 test('registers after ready', async (t) => {
@@ -497,48 +478,117 @@ test('registers after ready', async (t) => {
   assert.equal(env.client.created.length, 1);
 });
 
-test('set happy path', async (t) => {
+test('picker open, set writes the file', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  const i = interaction('set', { layer1: 'gorodok_raas_v1', layer2: 'AlBasrah_AAS_v1', layer2_exclude_team1: 'usa', layer2_exclude_team2: 'mea' });
-  await env.plugin.onInteraction(i);
+  const open = interaction('set');
+  await env.plugin.onInteraction(open);
+  assert.deepEqual(open.log[0], { type: 'defer', payload: { flags: 64 } });
+  assert.match(text(open), /No layers yet/);
+  const c = await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1|USA|MEA']);
+  assert.equal(c.log[0].type, 'deferUpdate');
   assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\nAlBasrah_AAS_v1|USA|MEA\r\n`);
   assert.deepEqual(env.rcon.calls, ['AdminReloadServerConfig']);
   assert.equal(env.row().list.setterId, 'u1');
   assert.equal(env.row().list.applied, true);
   assert.equal(env.row().list.matchStart, T0);
-  assert.deepEqual(i.log[0], { type: 'defer', payload: { flags: 64 } });
+  assert.deepEqual(c.log.at(-1).payload, { content: 'Set.', components: [] });
+  assert.equal(env.plugin.drafts.size, 0);
   assert.ok(env.channel.sent.at(-1).includes('AlBasrah_AAS_v1|USA|MEA'));
+});
+
+test('picker prefills the active list; pop and cancel', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
+  await env.plugin.onInteraction(interaction('set'));
+  assert.deepEqual(env.plugin.drafts.get('u1').entries, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
+  const pop = click(`mvn:${tokenOf(env)}:pop`);
+  await env.plugin.onInteraction(pop);
+  assert.match(pop.log[0].payload.content, /draft \(1\/6\)/);
+  const cancel = click(`mvn:${tokenOf(env)}:cancel`);
+  await env.plugin.onInteraction(cancel);
+  assert.deepEqual(cancel.log[0].payload, { content: 'Cancelled.', components: [] });
+  assert.equal(env.plugin.drafts.size, 0);
+});
+
+test('picker refuses stale, foreign and busy clicks', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onInteraction(interaction('set'));
+  const old = tokenOf(env);
+  await env.plugin.onInteraction(interaction('set')); // second open: new token
+  const stale = click(`mvn:${old}:pop`);
+  await env.plugin.onInteraction(stale);
+  assert.match(text(stale), /expired/);
+  env.plugin.drafts.get('u1').touchedAt -= 11 * 60e3;
+  const late = click(`mvn:${tokenOf(env)}:pop`);
+  await env.plugin.onInteraction(late);
+  assert.match(text(late), /expired/);
+  const foreign = click(`mvn:${tokenOf(env)}:pop`, [], { channelId: 'other' });
+  await env.plugin.onInteraction(foreign);
+  assert.equal(foreign.log.length, 0);
+  const notAdmin = click(`mvn:${tokenOf(env)}:pop`, [], { roles: [] });
+  await env.plugin.onInteraction(notAdmin);
+  assert.match(text(notAdmin), /not allowed/);
+  const other = click(`mvn:${tokenOf(env)}:pop`, [], { userId: 'u2' });
+  await env.plugin.onInteraction(other);
+  assert.match(text(other), /expired/);
+});
+
+test('double click on Set sets once', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onInteraction(interaction('set'));
+  env.plugin.drafts.get('u1').entries = ['Gorodok_RAAS_v1'];
+  const id = `mvn:${tokenOf(env)}:set`;
+  const [a, b] = [click(id), click(id)];
+  await Promise.all([env.plugin.onInteraction(a), env.plugin.onInteraction(b)]);
+  assert.equal(env.channel.sent.filter((m) => m.includes('Next vote')).length, 1);
+  assert.match(text(b), /Still working|expired/);
+});
+
+test('Set errors keep the draft: invalid entry, lock', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  const bad = await setVia(env, ['Nope_v1']);
+  assert.match(last(bad), /Nothing set[\s\S]*Nope_v1/);
+  assert.equal(env.plugin.drafts.get('u1').entries.length, 1);
+  assert.equal(env.file(), ORIGINAL);
+  await env.plugin.onInteraction(interaction('set'));
+  env.plugin.drafts.get('u1').entries = ['Gorodok_RAAS_v1'];
+  await env.plugin.onRoundEnded();
+  const locked = click(`mvn:${tokenOf(env)}:set`);
+  await env.plugin.onInteraction(locked);
+  assert.match(last(locked), /Vote in progress/);
+  assert.equal(env.file(), ORIGINAL);
 });
 
 test('set rejections', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  const run = async (values, opts) => {
-    const i = interaction('set', values, opts);
+  const open = async (opts) => {
+    const i = interaction('set', {}, opts);
     await env.plugin.onInteraction(i);
     return i;
   };
-  const ok = { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' };
-  assert.equal((await run(ok, { channelId: 'other' })).log.length, 0);
-  assert.match(text(await run(ok, { roles: [] })), /not allowed/);
-  assert.match(text(await run({ layer1: 'Nope_v1', layer2: 'AlBasrah_AAS_v1' })), /Nope_v1/);
+  assert.equal((await open({ channelId: 'other' })).log.length, 0);
+  assert.match(text(await open({ roles: [] })), /not allowed/);
   env.db.failNext = 1;
   env.db.failMsg = 'disk full';
-  assert.match(text(await run(ok)), /Saving failed/);
+  assert.match(last(await setVia(env, ['Gorodok_RAAS_v1'])), /Saving failed/);
   assert.equal(env.file(), ORIGINAL);
   assert.equal(env.plugin.state.list, null);
   await env.plugin.onRoundEnded();
-  assert.match(text(await run(ok)), /Vote in progress/);
+  assert.match(text(await open()), /Vote in progress/);
   assert.equal(env.file(), ORIGINAL);
 });
 
 test('set without backup on a marked file is refused', async (t) => {
   const env = await makeEnv({ file: renderList(['Gorodok_RAAS_v1'], null).toString() });
   t.after(() => env.plugin.unmount());
-  const i = interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
-  await env.plugin.onInteraction(i);
-  assert.match(text(i), /plugin wrote itself/);
+  const c = await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
+  assert.match(last(c), /plugin wrote itself/);
   assert.equal(env.rcon.calls.length, 0);
 });
 
@@ -546,14 +596,14 @@ test('set warns when the next layer is fixed', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   env.server.nextLayerToBeVoted = false;
-  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }));
+  await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
   assert.match(env.channel.sent.at(-1), /fixed the next layer/);
 });
 
 test('status and reset during the lock', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }));
+  await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
   const s = interaction('status');
   await env.plugin.onInteraction(s);
   assert.equal(s.log[0].type, 'reply');
@@ -566,27 +616,10 @@ test('status and reset during the lock', async (t) => {
   assert.equal(env.row().list, null);
 });
 
-test('autocomplete', async (t) => {
-  const env = await makeEnv();
-  t.after(() => env.plugin.unmount());
-  const i = interaction(null, {}, { focused: 'goro' });
-  await env.plugin.onInteraction(i);
-  assert.deepEqual(i.log, [{ type: 'respond', payload: [{ name: 'Gorodok_RAAS_v1', value: 'Gorodok_RAAS_v1' }] }]);
-  const side = interaction(null, { layer3: 'Gorodok_RAAS_v1' }, { focused: { name: 'layer3_exclude_team2', value: 'rgf+armo' } });
-  await env.plugin.onInteraction(side);
-  assert.deepEqual(side.log[0].payload.map((c) => c.value), ['RGF+Armored']);
-  const foreign = interaction(null, {}, { focused: 'goro', channelId: 'other' });
-  await env.plugin.onInteraction(foreign);
-  assert.equal(foreign.log.length, 0);
-});
-
 test('layer source offline', async (t) => {
   const env = await makeEnv({ fetchFails: true });
   t.after(() => env.plugin.unmount());
-  const a = interaction(null, {}, { focused: 'goro' });
-  await env.plugin.onInteraction(a);
-  assert.deepEqual(a.log, [{ type: 'respond', payload: [] }]);
-  const i = interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
+  const i = interaction('set');
   await env.plugin.onInteraction(i);
   assert.match(text(i), /Layer source/);
 });
@@ -594,7 +627,7 @@ test('layer source offline', async (t) => {
 test('handler errors never escape', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }, { throws: true }));
+  await env.plugin.onInteraction(interaction('set', {}, { throws: true }));
   await env.plugin.onInteraction(interaction('status', {}, { throws: true }));
 });
 
@@ -649,7 +682,7 @@ test('DB unreadable at start: commands refused, retry recovers', async (t) => {
   assert.ok(env.channel.sent.some((m) => m.includes('database')));
   assert.notEqual(env.plugin.retryTimer, null);
   for (const sub of ['set', 'reset']) {
-    const i = interaction(sub, { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' });
+    const i = interaction(sub);
     await env.plugin.onInteraction(i);
     assert.match(text(i), /database/);
   }
@@ -691,18 +724,9 @@ test('wrong faction error names only the affected team', () => {
 test('error reply stays within 2000 characters', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
-  const long = 'x'.repeat(200);
-  const values = Object.fromEntries(
-    Array.from({ length: 6 }, (_, i) => [
-      [`layer${i + 1}`, `Nope_${i}_${long}`],
-      [`layer${i + 1}_exclude_team1`, long],
-      [`layer${i + 1}_exclude_team2`, long]
-    ]).flat()
-  );
-  const i = interaction('set', values);
-  await env.plugin.onInteraction(i);
-  assert.ok(text(i).length <= 2000, `length ${text(i).length}`);
-  assert.match(text(i), /more/);
+  const c = await setVia(env, Array.from({ length: 6 }, (_, i) => `Nope_${i}_${'x'.repeat(300)}`));
+  assert.ok(last(c).length <= 2000, `length ${last(c).length}`);
+  assert.match(last(c), /more/);
 });
 
 test('round-change messages report a failed restore instead of success', async (t) => {
@@ -732,7 +756,7 @@ for (const mode of ['sftp', 'ftp']) {
     const env = await makeEnv({ mode });
     t.after(() => env.plugin.unmount());
     assert.equal(backupText(env), ORIGINAL);
-    await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1', layer2: 'AlBasrah_AAS_v1' }));
+    await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
     assert.equal(env.file(), `${MARKER}\r\nGorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n`);
     const missing = await makeEnv({ mode, file: null });
     t.after(() => missing.plugin.unmount());
@@ -745,7 +769,7 @@ test('sftp: a write that silently came out short is undone and not reloaded', as
   const env = await makeEnv({ mode: 'sftp' });
   t.after(() => env.plugin.unmount());
   sftpStub.faults.shortPut = 1;
-  await env.plugin.onInteraction(interaction('set', { layer1: 'Gorodok_RAAS_v1' }));
+  await setVia(env, ['Gorodok_RAAS_v1']);
   assert.equal(env.file(), ORIGINAL);
   assert.deepEqual(env.rcon.calls, []);
   assert.equal(env.plugin.lastSync.ok, false);

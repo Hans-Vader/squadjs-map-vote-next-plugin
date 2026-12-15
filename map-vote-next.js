@@ -21,9 +21,12 @@ const NONE = '__none';
 const ALL = '__all';
 const WHOLE = '__whole';
 const BUCKET_LABELS = { small: 'Small', medium: 'Medium', large: 'Large' };
-// The vote shows at most 6 layers (VoteConfig.cfg LayerOptionsNumber 2–6). Three fields per layer (layer,
-// exclude team 1, exclude team 2) stay within Discord's 25 per subcommand. Only layer1 is required.
-const LAYER_FIELDS = 6;
+const DRAFT_TTL = 10 * 60e3; // a picker draft dies 10 minutes after the last click
+const SET_TEXT = 'Set.';
+const EXPIRED_TEXT = 'This picker expired, run /nextvote set again.';
+const BUSY_TEXT = 'Still working…';
+const NOT_ALLOWED_TEXT = '⛔ You are not allowed to use /nextvote.';
+const SOURCE_DOWN_TEXT = '⚠️ Layer source unreachable, nothing set. Please try again in a minute.';
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
   '⏳ Vote in progress: `/nextvote set` is locked until the next round starts. `/nextvote reset` still works.';
@@ -202,55 +205,6 @@ export function sameRound(list, matchStartTime, now = Date.now()) {
   return now - list.setAt <= STALE_AFTER;
 }
 
-const has = (text, part) => text.toLowerCase().includes(part.toLowerCase());
-const choices = (options) => options.slice(0, 25).map((option) => ({ name: option, value: option }));
-
-export function suggestLayers(typed, index) {
-  const out = [];
-  for (const { rawName } of index.values()) {
-    if (has(rawName, String(typed ?? '').trim())) out.push(rawName);
-    if (out.length === 25) break;
-  }
-  return choices(out);
-}
-
-// Exclusions for one team of the layer in the same row: factions and +Unit, after "Faction+" that faction's units.
-export function suggestSide(layerName, team, typed, index) {
-  const layer = index.get(String(layerName ?? '').trim().toLowerCase());
-  if (!layer) return [];
-  const text = String(typed ?? '').trim();
-  if (!text.includes('+')) {
-    const anyUnit = unitsFor(layer, team, '').map((u) => `+${u}`);
-    return choices([...layer.teams[team], ...anyUnit].filter((option) => has(option, text)));
-  }
-  const [f, u = ''] = text.split('+').map((part) => part.trim());
-  const faction = f ? findFaction(layer, team, f) : '';
-  if (faction === undefined) return [];
-  return choices(unitsFor(layer, team, faction).filter((x) => has(x, u)).map((x) => `${faction}+${x}`));
-}
-
-// Builds `Layer` or `Layer|Team1|Team2` per row of /nextvote set fields; rows that cannot be built become errors.
-export function collectEntries(get, rows = LAYER_FIELDS) {
-  const raw = [];
-  const errors = [];
-  for (let i = 1; i <= rows; i++) {
-    const layer = get(`layer${i}`)?.trim();
-    const [t1, t2] = [1, 2].map((team) => get(`layer${i}_exclude_team${team}`)?.trim());
-    if (!layer) {
-      if (t1 || t2) errors.push(`layer${i}: exclusion without a layer`);
-    } else if (layer.includes('|')) {
-      errors.push(`${layer}: only the layer ID here, exclusions go into layer${i}_exclude_team1/2`);
-    } else if (!t1 && !t2) {
-      raw.push(layer);
-    } else if (!t1 || !t2) {
-      errors.push(`${layer}: exclude for team 1 and team 2 together (one side alone is not supported)`);
-    } else {
-      raw.push(`${layer}|${t1}|${t2}`);
-    }
-  }
-  return { raw, errors };
-}
-
 // ---- layer picker: draft and views (plain Discord API JSON) ----
 
 const emptySides = () => ({ 1: { faction: null, unit: null }, 2: { faction: null, unit: null } });
@@ -310,7 +264,7 @@ export function listView(draft, notice = '') {
   const lines = [`**Next vote – draft (${n}/${MAX_LAYERS})**`];
   lines.push(...(n ? draft.entries.map((e, i) => `${i + 1}. \`${e}\``) : ['No layers yet. Add up to 6.']));
   return {
-    content: clipLines(notice ? [notice, ...lines] : lines),
+    content: clipLines(notice ? [...notice.split('\n'), ...lines] : lines),
     components: [
       row(
         button(draft, 'add', 'Add layer', { style: 1, disabled: n >= MAX_LAYERS }),
@@ -428,6 +382,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (this.server.options.id == null) this.verbose(1, 'Server block has no "id", storing state under 0.');
     this.state = { backup: null, list: null };
     this.layers = new Map();
+    this.drafts = new Map(); // userId → picker draft, in memory only
     this.queue = Promise.resolve();
     this.lockedUntil = 0;
     this.retryTimer = null;
@@ -503,19 +458,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async registerCommand() {
     if (!this.channel) throw new Error(`channel ${this.options.channelID} not found`);
-    const field = (name, description, required = false) => ({ type: 3, name, description, required, autocomplete: true }); // 3 = STRING
-    const layerOptions = Array.from({ length: LAYER_FIELDS }, (_, i) => [
-      field(`layer${i + 1}`, `Layer ${i + 1} (layer ID)`, i === 0),
-      ...[1, 2].map((team) =>
-        field(`layer${i + 1}_exclude_team${team}`, `Layer ${i + 1}, exclude for team ${team}: Faction, Faction+Unit or +Unit`)
-      )
-    ]).flat();
     await this.options.discordClient.application.commands.create(
       {
         name: 'nextvote',
         description: 'Layers for the next map vote',
         options: [
-          { type: 1, name: 'set', description: 'Set the layers for the next vote', options: layerOptions },
+          { type: 1, name: 'set', description: 'Pick the layers for the next vote' },
           { type: 1, name: 'status', description: 'Show the current state' },
           { type: 1, name: 'reset', description: 'Discard the admin list, restore the default list' }
         ]
@@ -533,23 +481,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
   async onInteraction(interaction) {
     try {
       // Several SquadJS instances may share one bot: the channel decides who answers.
-      if (interaction.commandName !== 'nextvote' || interaction.channelId !== this.options.channelID) return;
-      if (interaction.isAutocomplete()) {
-        this.ensureLayers().catch(() => {}); // never wait: Discord gives 3 s
-        const focused = interaction.options.getFocused(true);
-        const side = /^layer(\d+)_exclude_team([12])$/.exec(focused.name);
-        let options = [];
-        if (this.isAdmin(interaction.member)) {
-          options = side
-            ? suggestSide(interaction.options.getString(`layer${side[1]}`), Number(side[2]), focused.value, this.layers)
-            : suggestLayers(focused.value, this.layers);
-        }
-        await interaction.respond(options);
+      if (interaction.channelId !== this.options.channelID) return;
+      if (typeof interaction.customId === 'string') {
+        if (interaction.customId.startsWith('mvn:')) await this.onPickerClick(interaction);
         return;
       }
-      if (!interaction.isChatInputCommand()) return;
+      if (interaction.commandName !== 'nextvote' || !interaction.isChatInputCommand()) return;
       if (!this.isAdmin(interaction.member)) {
-        await interaction.reply({ content: '⛔ You are not allowed to use /nextvote.', flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: NOT_ALLOWED_TEXT, flags: MessageFlags.Ephemeral });
         return;
       }
       const sub = interaction.options.getSubcommand();
@@ -557,7 +496,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
         await interaction.reply({ content: NOT_LOADED_TEXT, flags: MessageFlags.Ephemeral });
         return;
       }
-      if (sub === 'set') await this.cmdSet(interaction);
+      if (sub === 'set') await this.openPicker(interaction);
       else if (sub === 'status') await this.cmdStatus(interaction);
       else if (sub === 'reset') await this.cmdReset(interaction);
     } catch (err) {
@@ -565,7 +504,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
   }
 
-  async cmdSet(interaction) {
+  // ---- layer picker ----
+
+  async openPicker(interaction) {
     if (this.locked()) {
       await interaction.reply({ content: LOCKED_TEXT, flags: MessageFlags.Ephemeral });
       return;
@@ -573,18 +514,60 @@ export default class MapVoteNext extends DiscordBasePlugin {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await this.ensureLayers();
     if (this.layers.size === 0) {
-      await interaction.editReply('⚠️ Layer source unreachable, nothing set. Please try again in a minute.');
+      await interaction.editReply(SOURCE_DOWN_TEXT);
       return;
     }
-    const { raw, errors: rowErrors } = collectEntries((name) => interaction.options.getString(name));
-    const checked = validateEntries(raw, this.layers);
-    const entries = checked.entries;
-    const errors = [...rowErrors, ...checked.errors];
-    if (errors.length || !entries.length) {
-      await interaction.editReply(clipLines(['❌ Nothing set:', ...(errors.length ? errors.map((e) => `• ${e}`) : ['• no layers given'])]));
-      return;
+    const list = this.state.list;
+    const draft = newDraft(list && !list.done ? list.entries : []);
+    this.drafts.set(interaction.user.id, draft);
+    await interaction.editReply(listView(draft));
+  }
+
+  // Button and select clicks on a picker message: custom ID `mvn:<token>:<action>[:<arg>]`.
+  async onPickerClick(interaction) {
+    const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+    if (!this.isAdmin(interaction.member)) return ephemeral(NOT_ALLOWED_TEXT);
+    const [, token, action, arg] = interaction.customId.split(':');
+    const draft = this.drafts.get(interaction.user.id);
+    if (!draft || draft.token !== token || Date.now() - draft.touchedAt > DRAFT_TTL) return ephemeral(EXPIRED_TEXT);
+    if (draft.busy) return ephemeral(BUSY_TEXT);
+    draft.touchedAt = Date.now();
+    if (action === 'set') return this.pickerSet(interaction, draft);
+    if (action === 'add') {
+      Object.assign(draft, { view: 'layer', map: null, layer: null, ex: newDraft().ex });
+      return interaction.update(layerView(draft, this.layers));
     }
-    await interaction.editReply(await this.enqueue(() => this.applySet(entries, interaction)));
+    if (action === 'pop') {
+      draft.entries.pop();
+      return interaction.update(listView(draft));
+    }
+    if (action === 'cancel') {
+      this.drafts.delete(interaction.user.id);
+      return interaction.update({ content: 'Cancelled.', components: [] });
+    }
+    return this.pickerScreen(interaction, draft, action, arg);
+  }
+
+  // Screen actions of the map/layer and exclusion screens.
+  async pickerScreen() {}
+
+  async pickerSet(interaction, draft) {
+    draft.busy = true; // before the first await, so a second click sees it
+    try {
+      await interaction.deferUpdate();
+      await this.ensureLayers();
+      if (this.layers.size === 0) return await interaction.editReply(listView(draft, SOURCE_DOWN_TEXT));
+      const { entries, errors } = validateEntries(draft.entries, this.layers);
+      if (errors.length) {
+        return await interaction.editReply(listView(draft, ['❌ Nothing set:', ...errors.map((e) => `• ${e}`)].join('\n')));
+      }
+      const result = await this.enqueue(() => this.applySet(entries, interaction));
+      if (result !== SET_TEXT) return await interaction.editReply(listView(draft, result));
+      this.drafts.delete(interaction.user.id);
+      await interaction.editReply({ content: SET_TEXT, components: [] });
+    } finally {
+      draft.busy = false;
+    }
   }
 
   // Runs in the queue. Returns the private answer; success also goes to the channel.
@@ -627,7 +610,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     ];
     if (this.server.nextLayerToBeVoted === false) lines.push(FIXED_WARNING);
     await this.notify(lines.join('\n'));
-    return 'Set.';
+    return SET_TEXT;
   }
 
   async cmdStatus(interaction) {
