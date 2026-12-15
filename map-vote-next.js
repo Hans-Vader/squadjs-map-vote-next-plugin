@@ -60,10 +60,54 @@ export function buildLayerIndex(sources) {
         if (String(faction.defaultUnit).includes('CombinedArms')) types.unshift('CombinedArms');
         units[faction.factionId] = [...new Set([...(units[faction.factionId] ?? []), ...types])];
       }
-      index.set(rawName.toLowerCase(), { rawName, teams, units });
+      const mapName = typeof layer.mapName === 'string' && layer.mapName ? layer.mapName : rawName.split('_')[0];
+      const gamemode = typeof layer.gamemode === 'string' ? layer.gamemode : '';
+      index.set(rawName.toLowerCase(), {
+        rawName,
+        teams,
+        units,
+        mapName,
+        label: gamemode ? `${gamemode} ${layer.layerVersion ?? ''}`.trim() : rawName,
+        sizeKm: parseSizeKm(layer.mapSize),
+        pickable: !/^training$/i.test(gamemode) && !/^(jensen|tutorial)/i.test(mapName)
+      });
     }
   }
   return index;
+}
+
+// '4.0x4.0 km' → 4 (larger side); abs() tolerates a sign typo upstream, 0 or unparseable → null.
+export function parseSizeKm(raw) {
+  const m = /(-?[\d.]+)\s*x\s*(-?[\d.]+)/i.exec(String(raw ?? ''));
+  const [w, h] = m ? [Math.abs(Number(m[1])), Math.abs(Number(m[2]))] : [0, 0];
+  return w > 0 && h > 0 ? Math.max(w, h) : null;
+}
+
+// Buckets as in squad-layer-voter: small < 3 km ≤ medium < 4.5 km ≤ large; unknown size counts as medium.
+export function sizeBucket(km) {
+  if (km == null) return 'medium';
+  return km < 3 ? 'small' : km < 4.5 ? 'medium' : 'large';
+}
+
+// Pickable maps per size bucket; a map's size is its largest layer (skirmish layers reuse the map smaller).
+export function mapsBySize(index) {
+  const sizes = new Map();
+  for (const layer of index.values()) {
+    if (!layer.pickable) continue;
+    const known = sizes.get(layer.mapName);
+    sizes.set(layer.mapName, known == null || (layer.sizeKm ?? -1) > known ? layer.sizeKm : known);
+  }
+  const out = { small: [], medium: [], large: [] };
+  for (const [map, km] of sizes) out[sizeBucket(km)].push(map);
+  for (const maps of Object.values(out)) maps.sort((a, b) => a.localeCompare(b));
+  return out;
+}
+
+export function layersOfMap(index, mapName) {
+  return [...index.values()]
+    .filter((layer) => layer.pickable && layer.mapName === mapName)
+    .map(({ rawName, label }) => ({ rawName, label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
 }
 
 const findFaction = (layer, team, id) => layer.teams[team].find((f) => f.toLowerCase() === id.toLowerCase());

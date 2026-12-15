@@ -60,7 +60,7 @@ fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggestLayers, suggestSide, collectEntries, noBackupReason } = mod;
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, suggestLayers, suggestSide, collectEntries, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap } = mod;
 
 const LAYERS = {
   Maps: [
@@ -164,6 +164,33 @@ test('suggest units after +', () => {
   assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 1, 'caf+', IDX)), ['CAF+CombinedArms', 'CAF+Armored', 'CAF+Motorized']);
   assert.deepEqual(values(suggestSide('Gorodok_RAAS_v1', 2, '+air', IDX)), ['+AirAssault']);
   assert.deepEqual(suggestSide('Gorodok_RAAS_v1', 1, 'RGF+', IDX), []); // RGF is not on team 1
+});
+
+test('parseSizeKm and sizeBucket', () => {
+  assert.equal(parseSizeKm('4.0x4.0 km'), 4);
+  assert.equal(parseSizeKm('-4.1x3 km'), 4.1);
+  assert.equal(parseSizeKm('0x0 km'), null);
+  assert.equal(parseSizeKm(''), null);
+  assert.equal(sizeBucket(2.9), 'small');
+  assert.equal(sizeBucket(3), 'medium');
+  assert.equal(sizeBucket(4.5), 'large');
+  assert.equal(sizeBucket(null), 'medium');
+});
+
+test('mapsBySize and layersOfMap', () => {
+  const idx = buildLayerIndex([[
+    { rawName: 'Sumari_Seed_v1', mapName: 'Sumari Bala', gamemode: 'Seed', layerVersion: 'v1', mapSize: '1.3x1.3 km', factions: [] },
+    { rawName: 'Yehorivka_RAAS_v1', mapName: 'Yehorivka', gamemode: 'RAAS', layerVersion: 'v1', mapSize: '6.4x6.4 km', factions: [] },
+    { rawName: 'Yehorivka_Skirmish_v1', mapName: 'Yehorivka', gamemode: 'Skirmish', layerVersion: 'v1', mapSize: '2x2 km', factions: [] },
+    { rawName: 'JensensRange_v1', mapName: "Jensen's Range", gamemode: 'Training', factions: [] },
+    { rawName: 'Modded_AAS_v2', factions: [] }
+  ]]);
+  assert.deepEqual(mapsBySize(idx), { small: ['Sumari Bala'], medium: ['Modded'], large: ['Yehorivka'] });
+  assert.deepEqual(layersOfMap(idx, 'Yehorivka'), [
+    { rawName: 'Yehorivka_RAAS_v1', label: 'RAAS v1' },
+    { rawName: 'Yehorivka_Skirmish_v1', label: 'Skirmish v1' }
+  ]);
+  assert.deepEqual(layersOfMap(idx, 'Modded'), [{ rawName: 'Modded_AAS_v2', label: 'Modded_AAS_v2' }]);
 });
 
 test('buildLayerIndex: first source wins', () => {
