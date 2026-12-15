@@ -60,7 +60,7 @@ fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView } = mod;
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView } = mod;
 
 const LAYERS = {
   Maps: [
@@ -194,12 +194,27 @@ test('listView buttons follow the entry count', () => {
   const empty = listView(newDraft());
   assert.match(empty.content, /No layers yet/);
   assert.equal(find(empty, ':set').disabled, true);
-  assert.equal(find(empty, ':pop').disabled, true);
+  assert.equal(find(empty, ':rm').disabled, true);
   const full = listView(newDraft(Array.from({ length: 6 }, (_, i) => `L${i}`)), 'Saving failed');
   assert.match(full.content, /^Saving failed\n/);
   assert.match(full.content, /draft \(6\/6\)/);
   assert.equal(find(full, ':add').disabled, true);
   assert.ok(ids(full).every((id) => id.startsWith(`mvn:`)));
+});
+
+test('removeView lists the entries, confirmRemoveView names the entry', () => {
+  const d = newDraft(['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1|USA|MEA']);
+  const pick = removeView(d);
+  assert.deepEqual(find(pick, ':rmpick').options.map((o) => [o.label, o.value]), [
+    ['1. Gorodok_RAAS_v1', '0'],
+    ['2. AlBasrah_AAS_v1|USA|MEA', '1']
+  ]);
+  assert.ok(find(pick, ':back'));
+  d.remove = 'AlBasrah_AAS_v1|USA|MEA';
+  const confirm = confirmRemoveView(d);
+  assert.match(confirm.content, /AlBasrah_AAS_v1\|USA\|MEA/);
+  assert.equal(find(confirm, ':rmyes').style, 4);
+  assert.ok(find(confirm, ':rmno'));
 });
 
 test('layerView: size menus, layer menu, limits', () => {
@@ -526,15 +541,31 @@ test('picker open, set writes the file', async (t) => {
   assert.ok(env.channel.sent.at(-1).includes('AlBasrah_AAS_v1|USA|MEA'));
 });
 
-test('picker prefills the active list; pop and cancel', async (t) => {
+test('picker prefills the active list; remove with confirmation, then cancel', async (t) => {
   const env = await makeEnv();
   t.after(() => env.plugin.unmount());
   await setVia(env, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
   await env.plugin.onInteraction(interaction('set'));
-  assert.deepEqual(env.plugin.drafts.get('u1').entries, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
-  const pop = click(`mvn:${tokenOf(env)}:pop`);
-  await env.plugin.onInteraction(pop);
-  assert.match(pop.log[0].payload.content, /draft \(1\/6\)/);
+  const draft = () => env.plugin.drafts.get('u1');
+  assert.deepEqual(draft().entries, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
+  const go = async (action, values) => {
+    const c = click(`mvn:${tokenOf(env)}:${action}`, values);
+    await env.plugin.onInteraction(c);
+    return c.log[0].payload;
+  };
+  assert.match((await go('rm')).content, /Remove a layer/);
+  assert.match((await go('back')).content, /draft \(2\/6\)/);
+  await go('rm');
+  assert.match((await go('rmpick', ['0'])).content, /Remove `Gorodok_RAAS_v1`/);
+  assert.match((await go('rmno')).content, /draft \(2\/6\)/);
+  await go('rm');
+  await go('rmpick', ['0']);
+  const after = await go('rmyes');
+  assert.match(after.content, /draft \(1\/6\)/);
+  assert.deepEqual(draft().entries, ['AlBasrah_AAS_v1']);
+  assert.equal(draft().remove, null);
+  assert.equal(env.rcon.calls.length, 1); // only the first Set reloaded; removing writes nothing
+  assert.deepEqual(env.row().list.entries, ['Gorodok_RAAS_v1', 'AlBasrah_AAS_v1']);
   const cancel = click(`mvn:${tokenOf(env)}:cancel`);
   await env.plugin.onInteraction(cancel);
   assert.deepEqual(cancel.log[0].payload, { content: 'Cancelled.', components: [] });
@@ -547,20 +578,20 @@ test('picker refuses stale, foreign and busy clicks', async (t) => {
   await env.plugin.onInteraction(interaction('set'));
   const old = tokenOf(env);
   await env.plugin.onInteraction(interaction('set')); // second open: new token
-  const stale = click(`mvn:${old}:pop`);
+  const stale = click(`mvn:${old}:rm`);
   await env.plugin.onInteraction(stale);
   assert.match(text(stale), /expired/);
   env.plugin.drafts.get('u1').touchedAt -= 11 * 60e3;
-  const late = click(`mvn:${tokenOf(env)}:pop`);
+  const late = click(`mvn:${tokenOf(env)}:rm`);
   await env.plugin.onInteraction(late);
   assert.match(text(late), /expired/);
-  const foreign = click(`mvn:${tokenOf(env)}:pop`, [], { channelId: 'other' });
+  const foreign = click(`mvn:${tokenOf(env)}:rm`, [], { channelId: 'other' });
   await env.plugin.onInteraction(foreign);
   assert.equal(foreign.log.length, 0);
-  const notAdmin = click(`mvn:${tokenOf(env)}:pop`, [], { roles: [] });
+  const notAdmin = click(`mvn:${tokenOf(env)}:rm`, [], { roles: [] });
   await env.plugin.onInteraction(notAdmin);
   assert.match(text(notAdmin), /not allowed/);
-  const other = click(`mvn:${tokenOf(env)}:pop`, [], { userId: 'u2' });
+  const other = click(`mvn:${tokenOf(env)}:rm`, [], { userId: 'u2' });
   await env.plugin.onInteraction(other);
   assert.match(text(other), /expired/);
 });

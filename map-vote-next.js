@@ -227,6 +227,7 @@ export function newDraft(entries = []) {
     map: null,
     layer: null,
     ex: emptySides(),
+    remove: null, // entry waiting for the remove confirmation
     touchedAt: Date.now(),
     busy: false
   };
@@ -278,11 +279,28 @@ export function listView(draft, notice = '') {
     components: [
       row(
         button(draft, 'add', 'Add layer', { style: 1, disabled: n >= MAX_LAYERS }),
-        button(draft, 'pop', 'Remove last', { disabled: n === 0 }),
+        button(draft, 'rm', 'Remove layer', { disabled: n === 0 }),
         button(draft, 'set', 'Set', { style: 1, disabled: n === 0 }),
         button(draft, 'cancel', 'Cancel', { style: 4 })
       )
     ]
+  };
+}
+
+// Remove, screen 1: pick the entry. The value is its position; the confirmation keeps the entry itself.
+export function removeView(draft) {
+  const options = draft.entries.map((e, i) => ({ label: `${i + 1}. ${e}`.slice(0, 100), value: String(i) }));
+  return {
+    content: '**Remove a layer from the draft**',
+    components: [row(select(draft, 'rmpick', 'Layer to remove', options)), row(button(draft, 'back', 'Back'))]
+  };
+}
+
+// Remove, screen 2: confirm. Only the draft changes; Set writes it.
+export function confirmRemoveView(draft) {
+  return {
+    content: `Remove \`${draft.remove}\` from the draft?`,
+    components: [row(button(draft, 'rmyes', 'Yes, remove', { style: 4 }), button(draft, 'rmno', 'No'))]
   };
 }
 
@@ -546,10 +564,6 @@ export default class MapVoteNext extends DiscordBasePlugin {
       Object.assign(draft, { view: 'layer', map: null, layer: null, ex: newDraft().ex });
       return interaction.update(layerView(draft, this.layers));
     }
-    if (action === 'pop') {
-      draft.entries.pop();
-      return interaction.update(listView(draft));
-    }
     if (action === 'cancel') {
       this.drafts.delete(interaction.user.id);
       return interaction.update({ content: 'Cancelled.', components: [] });
@@ -573,6 +587,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
       draft.ex[side[1]] = { faction: value === NONE ? null : value === ALL ? '*' : value, unit: null };
     } else if (side) {
       draft.ex[side[1]].unit = value === WHOLE || value === NONE ? null : value;
+    } else if (action === 'rm') {
+      draft.view = 'remove';
+    } else if (action === 'rmpick' && draft.entries[Number(value)] !== undefined) {
+      Object.assign(draft, { view: 'confirm', remove: draft.entries[Number(value)] });
+    } else if (action === 'rmyes' || action === 'rmno') {
+      if (action === 'rmyes') draft.entries = draft.entries.filter((e) => e !== draft.remove);
+      Object.assign(draft, { view: 'list', remove: null });
     } else if (action === 'take') {
       const result = draftEntry(draft);
       if (result.entry) {
@@ -582,7 +603,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
     } else {
       return; // unknown action: ignore
     }
-    const views = { list: () => listView(draft), layer: () => layerView(draft, this.layers), exclude: () => excludeView(draft, this.layers) };
+    const views = {
+      list: () => listView(draft),
+      remove: () => removeView(draft),
+      confirm: () => confirmRemoveView(draft),
+      layer: () => layerView(draft, this.layers),
+      exclude: () => excludeView(draft, this.layers)
+    };
     await interaction.update(views[draft.view]());
   }
 
