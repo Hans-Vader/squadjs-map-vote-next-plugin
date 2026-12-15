@@ -288,6 +288,16 @@ test("Jensen's Range lobby layers are not pickable", () => {
   assert.deepEqual(mapsBySize(idx), { small: [], medium: [], large: [] });
 });
 
+test('Fireteam layers are not pickable', () => {
+  const idx = buildLayerIndex([[
+    { rawName: 'Anvil_Fireteam_v1', mapName: 'Anvil', gamemode: 'Fireteam', layerVersion: 'v1', factions: [] },
+    { rawName: 'Chora_FireTeam_v1', mapName: 'Chora', factions: [] },
+    { rawName: 'Anvil_RAAS_v1', mapName: 'Anvil', gamemode: 'RAAS', layerVersion: 'v1', factions: [] }
+  ]]);
+  assert.deepEqual(layersOfMap(idx, 'Anvil'), [{ rawName: 'Anvil_RAAS_v1', label: 'RAAS v1' }]);
+  assert.deepEqual(layersOfMap(idx, 'Chora'), []);
+});
+
 test('buildLayerIndex: first source wins', () => {
   const idx = buildLayerIndex([
     [{ rawName: 'A_v1', factions: [{ factionId: 'X', availableOnTeams: [1] }] }],

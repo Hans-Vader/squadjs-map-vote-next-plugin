@@ -86,9 +86,12 @@ export function buildLayerIndex(sources) {
         mapName,
         label: gamemode ? `${gamemode} ${layer.layerVersion ?? ''}`.trim() : rawName,
         sizeKm: parseSizeKm(layer.mapSize),
-        // as squad-layer-voter: no training, Jensen's Range (incl. the JesensRange typo) or tutorial layers
+        // as squad-layer-voter: no training, Jensen's Range (incl. the JesensRange typo) or tutorial layers; no Fireteam
         pickable:
-          !/^training$/i.test(gamemode) && !/^(jensen|tutorial)/i.test(mapName) && !/je?n?sens?range/i.test(`${layer.mapId ?? ''} ${rawName}`)
+          !/^training$/i.test(gamemode) &&
+          !/fire_?team/i.test(`${gamemode} ${rawName}`) &&
+          !/^(jensen|tutorial)/i.test(mapName) &&
+          !/je?n?sens?range/i.test(`${layer.mapId ?? ''} ${rawName}`)
       });
     }
   }
