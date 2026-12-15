@@ -39,6 +39,8 @@ Copy `map-vote-next.js` to `squad-server/plugins/` and add it to `config.json`:
   "channelID": "123456789012345678",
   "adminRoleIDs": ["123456789012345678"],
   "layerVotingPath": "/SquadGame/ServerConfig/LayerVoting.cfg",
+  "layerVotingLowPlayersPath": "/SquadGame/ServerConfig/LayerVotingLowPlayers.cfg",
+  "layerVotingNightPath": "/SquadGame/ServerConfig/LayerVotingNight.cfg",
   "layerSources": ["https://raw.githubusercontent.com/fantinodavide/SquadLayerList/main/layers.json"]
 }
 ```
