@@ -147,3 +147,52 @@ export function parseRotation(text, { index, validateEntries }) {
   }
   return done({ timezone: file.timezone, schedule, rotations });
 }
+
+const WEEK = 7 * 1440;
+
+// Weekday (0 = Sunday), minutes since midnight and date of a moment in a time zone.
+function localTime(timeZone, now) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hourCycle: 'h23',
+    weekday: 'short',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  }).formatToParts(now);
+  const get = (type) => parts.find((part) => part.type === type).value;
+  return {
+    weekday: DAYS.indexOf(get('weekday').toLowerCase()),
+    minutes: Number(get('hour')) * 60 + Number(get('minute')),
+    date: [Number(get('year')), Number(get('month')) - 1, Number(get('day'))]
+  };
+}
+
+// The schedule entry in force: the one that started last, looking back over the whole week.
+// `key` names this start; a new key means the entry starts and its rotation begins at step 1.
+// ponytail: an entry between 02:00 and 03:00 can start twice on the night the clocks go back
+export function activeEntry(config, now) {
+  if (!config.schedule.length) return null;
+  const local = localTime(config.timezone, now);
+  let current = null;
+  let next = null;
+  for (const entry of config.schedule) {
+    for (const day of entry.days) {
+      const since = ((local.weekday - day) * 1440 + local.minutes - entry.minutes + WEEK) % WEEK;
+      if (!current || since < current.since) current = { since, entry };
+      if (!next || WEEK - since < next.ahead) next = { ahead: WEEK - since, entry, day };
+    }
+  }
+  const { from, rotation, minutes } = current.entry;
+  const [year, month, day] = local.date;
+  const daysBack = (current.since + minutes - local.minutes) / 1440;
+  const start = new Date(Date.UTC(year, month, day - daysBack)).toISOString().slice(0, 10);
+  const dayName = DAYS[next.day];
+  return {
+    key: `${start} ${from} ${rotation}`,
+    rotation,
+    next: { day: dayName[0].toUpperCase() + dayName.slice(1), from: next.entry.from, rotation: next.entry.rotation }
+  };
+}

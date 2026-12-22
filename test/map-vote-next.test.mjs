@@ -60,7 +60,7 @@ for (const f of ['map-vote-next.js', 'map-vote-next-rotation.mjs']) fs.copyFileS
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { parseRotation } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
+const { parseRotation, activeEntry, drawStep, hitsRepeat } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
 const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView } = mod;
 
 const LAYERS = {
@@ -1255,4 +1255,20 @@ test('parseRotation reports every problem and returns no config', () => {
     assert.match(errors.join('\n'), want);
   }
   assert.equal(parse(rotationFile({ timezone: 'Foo/Bar', scheduel: [] })).errors.length, 2); // all at once
+});
+
+test('activeEntry: latest start wins, across midnight, weekend and time zones', () => {
+  const cfg = (schedule, timezone = 'UTC') => parse(rotationFile({ schedule, timezone })).config;
+  const at = (c, iso) => activeEntry(c, Date.parse(iso));
+  const two = cfg([{ from: '10:00', rotation: 'day' }, { from: '16:00', rotation: 'evening' }]);
+  assert.deepEqual(at(two, '2026-12-22T15:59:59Z'), { key: '2026-12-22 10:00 day', rotation: 'day', next: { day: 'Tue', from: '16:00', rotation: 'evening' } });
+  assert.equal(at(two, '2026-12-22T16:00:00Z').key, '2026-12-22 16:00 evening');
+  assert.equal(at(two, '2026-12-23T09:00:00Z').key, '2026-12-22 16:00 evening'); // over midnight
+  const weekdays = cfg([{ days: 'mon-fri', from: '16:00', rotation: 'evening' }]);
+  assert.equal(at(weekdays, '2026-12-27T12:00:00Z').key, '2026-12-25 16:00 evening'); // Sunday → Friday
+  assert.equal(at(weekdays, '2026-12-28T15:00:00Z').key, '2026-12-25 16:00 evening'); // Monday, before the start
+  assert.equal(at(cfg([{ from: '16:00', rotation: 'day' }], 'Europe/Berlin'), '2026-12-22T15:00:00Z').key, '2026-12-22 16:00 day');
+  // spring change: 02:30 does not exist on 2027-03-28 in Berlin, the entry starts at 03:00
+  assert.equal(at(cfg([{ from: '02:30', rotation: 'day' }], 'Europe/Berlin'), '2027-03-28T01:00:00Z').key, '2027-03-28 02:30 day');
+  assert.equal(at(cfg([]), '2026-12-22T12:00:00Z'), null);
 });
