@@ -1,5 +1,9 @@
 # MapVoteNext – SquadJS plugin
 
+> [!WARNING]
+> **Work in progress.** This plugin is still being developed and tested. Options, commands and the format of the
+> rotation file may change, and there may be bugs. Try it on a test server first and keep a copy of your server config.
+
 Decides which layers the map vote offers, in two ways:
 
 - **Next vote:** admins pick the layers for the next vote in a Discord channel.
@@ -116,6 +120,14 @@ Errors are visible only to the caller. Success messages and status are visible t
 
 ## Rotation
 
+Squad itself offers either a fixed rotation without a vote or a vote without an order:
+
+![Squad's two modes. Fixed rotation: the server plays LayerRotation.cfg in order, players do not vote. Layer vote: up to 6 layers from a pool are up for vote. Neither way lets you decide which layers are up for vote in which round.](docs/images/squad-modes.png)
+
+The rotation combines both, a fixed order with a vote on every step:
+
+![Six limits in Squad and what MapVoteNext offers instead, for order, time, the vote after seeding, repeats, factions and editing.](docs/images/rotation-overview.png)
+
 A JSON file says what is up for vote. A **schedule** picks a **rotation** by weekday and time; a rotation is a list of
 **steps**, and each step is one vote. Set `rotationPath` to the file and edit it by hand or
 [in Discord](#editing-in-discord):
@@ -162,6 +174,20 @@ A JSON file says what is up for vote. A **schedule** picks a **rotation** by wee
 | step: `layers` | 1–6 layers, exactly these are offered. Exclusions as in `/nextvote set`: `Layer\|Team1\|Team2`. |
 | step: `maps` + `modes` | One random layer per map in one of the modes, at most six maps. Map names as in the picker (`Al Basrah`); spaces, apostrophes and case do not matter. If `noRepeat` leaves fewer than two maps, those not played for the longest time come back. |
 
+A week can look like this, with as many rotations as you like (an example, not the file above):
+
+![Example week with five rotations: day, evening, an Invasion night on Tuesday, classics on Thursday evening and Saturday midday, weekend from Friday 16:00, and a pause every night from 02:00 to 10:00.](docs/images/rotation-schedule.png)
+
+A rotation can have any number of steps. The file sets what each step offers, the players choose:
+
+![Example rotation with a vote after seeding and twelve steps. The first four votes are shown in detail, each with three layers and the one that was chosen.](docs/images/rotation-steps.png)
+
+When the next schedule entry starts, its rotation takes over at step 1:
+
+![Example Saturday: the rotation classics runs steps 1 to 4, at 14:00 the rotation weekend takes over and begins at step 1.](docs/images/rotation-change.png)
+
+In detail:
+
 - **Each start of a schedule entry begins with step 1.** If an entry starts during a round, the list on the server is
   replaced within a minute; during a vote, right after it.
 - **A step is done when players voted on its list** and the next round runs on one of its layers. Otherwise it stays:
@@ -199,6 +225,8 @@ Requirements, in addition to those above (`VoteConfig.cfg`):
 - Turn off the AfterSeedLayer plugin if you use `afterSeed`. It fixes the next layer, so there would be no vote.
 
 ### Editing in Discord
+
+![The commands /rotation edit, download and upload, and a recreated Save screen that lists the changes and the next vote before anything is written.](docs/images/rotation-editor.png)
 
 Everything the file can hold can be edited in Discord too. The file stays the only source, so both ways can be mixed.
 All answers are visible only to you; the channel gets a message when something was saved.
