@@ -1,6 +1,6 @@
 # Rotation editor in Discord – design
 
-Date: 2026-12-22 · Status: checked by a second reader, waiting for the operator's approval
+Date: 2026-12-22 · Status: approved by the operator on 2026-12-22
 
 Markers: **[decided]** = the server operator said so. **[call]** = chosen by the author, open to correction.
 
