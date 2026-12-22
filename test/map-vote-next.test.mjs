@@ -2977,6 +2977,37 @@ test('save: the line about the next vote says what then happens', async (t) => {
         await newGame(env, 'Skorpo_RAAS_v1');
         assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
       }
+    },
+    ...[
+      // the round starts with the old file: after its last step comes step 1, also if the new file has more
+      { name: 'a step added at the end', steps: [...STEPS, { layers: ['Skorpo_RAAS_v1'] }], says: 'evening, step 1/3 – no change.', next: ['Kokan_AAS_v1', 'Mestia_AAS_v1'] },
+      { name: 'a step added at the front', steps: [{ layers: ['Skorpo_RAAS_v1'] }, ...STEPS], says: 'evening, step 1/3 – its list changes.', next: ['Skorpo_RAAS_v1'] }
+    ].map(({ name, steps, says, next }) => ({
+      name: `${name} during the vote on the last step`,
+      before: async (env) => {
+        await afterVote(env, 'Mestia_AAS_v1');
+        await env.plugin.onRoundEnded();
+      },
+      to: withEvening({ steps }),
+      says: `${says} Applies after this vote.`,
+      list: ['Harju_RAAS_v1'],
+      then: async (env) => {
+        await newGame(env, 'Harju_RAAS_v1');
+        assert.equal(env.file(), listFile(...next));
+      }
+    })),
+    {
+      name: 'list of an admin in a seed round',
+      from: withEvening({ afterSeed: SEED }),
+      env: { currentMap: SEEDING },
+      before: (env) => setVia(env, ['Harju_AAS_v1']),
+      to: withEvening({ afterSeed: { layers: ['Narva_RAAS_v1'] } }),
+      says: 'the list of Admin, no change. Then: evening, step 1/2 – no change.',
+      list: ['Harju_AAS_v1'],
+      then: async (env) => {
+        await afterVote(env, 'Harju_AAS_v1');
+        assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+      }
     }
   ];
   for (const c of cases) {
@@ -3115,6 +3146,73 @@ test('save now: a file changed meanwhile is not overwritten unasked', async (t) 
   assert.equal(disk(), mine);
 });
 
+test('save: the changes are those to the file, also while it is not in force yet', async (t) => {
+  const { env, ed } = await editorOn(t);
+  const save = async (editor, user, file) => {
+    env.plugin.editors.get(user).config = parse(file).config;
+    await editor.command('edit');
+    await editor.press('save');
+    const shown = editor.text;
+    await editor.press('savenow');
+    return [shown, env.channel.sent.at(-1)];
+  };
+  const other = editorOf(env, 'u2');
+  await env.plugin.onRoundEnded(); // from now on nothing comes into force
+  const mine = withEvening({ steps: [{ layers: ['Skorpo_RAAS_v1'] }] });
+  await save(ed, 'u1', mine);
+  await other.command('edit');
+  for (const text of await save(other, 'u2', { ...mine, timezone: 'Europe/Berlin' })) {
+    assert.match(text, /\+ time zone: Europe\/Berlin/);
+    assert.doesNotMatch(text, /Skorpo/); // not theirs
+  }
+  await other.command('edit');
+  for (const text of await save(other, 'u2', rotationFile({ timezone: 'Europe/Berlin' }))) assert.match(text, /- evening, step 1: Skorpo_RAAS_v1/);
+
+  await newGame(env, 'Kokan_AAS_v1');
+  await ed.command('edit');
+  const weekend = { ...rotationFile().rotations, weekend: { steps: [{ layers: ['Skorpo_RAAS_v1'] }] } };
+  setRotation(env, rotationFile({ timezone: 'Europe/Berlin', rotations: weekend })); // by hand
+  await save(ed, 'u1', rotationFile());
+  await ed.press('anyway');
+  assert.match(env.channel.sent.find((m) => m.startsWith('📝') && m.includes('weekend')) ?? '', /- weekend/);
+});
+
+test('save: a rotation called "pause" is no pause', async (t) => {
+  const { env, ed } = await editorOn(t, rotationFile({ schedule: [{ from: '10:00', rotation: 'pause' }], rotations: { pause: { steps: [STEPS[0]] } } }));
+  env.plugin.editors.get('u1').config.schedule[0].rotation = null;
+  await ed.command('edit');
+  await ed.press('save');
+  assert.match(ed.text, /- schedule: daily 10:00 → "pause"\n\+ schedule: daily 10:00 → pause\n/);
+});
+
+test('save now: says so if the file is damaged afterwards, and leaves one alone that it cannot read', async (t) => {
+  const { env, ed } = await editorOn(t);
+  const previous = fs.readFileSync(env.rotationPath, 'utf8');
+  redraft(env, rotationFile({ timezone: 'Europe/Berlin' }));
+  await ed.command('edit');
+  await ed.press('save');
+  const { writeFile, readFile } = fs.promises;
+  t.after(() => Object.assign(fs.promises, { writeFile, readFile }));
+  fs.promises.writeFile = async (file, data, ...rest) => {
+    if (file !== env.rotationPath) return writeFile(file, data, ...rest);
+    await writeFile(file, data.subarray(0, 20));
+    throw new Error('ENOSPC: no space left');
+  };
+  await ed.press('savenow');
+  assert.match(ed.text, /^❌ Not saved: ENOSPC: no space left\. .*damaged/);
+  fs.promises.writeFile = writeFile;
+  fs.writeFileSync(env.rotationPath, previous);
+
+  fs.promises.readFile = async (file, ...rest) => {
+    if (file === env.rotationPath) throw new Error('EACCES: permission denied');
+    return readFile(file, ...rest);
+  };
+  await ed.press('savenow');
+  await ed.press('anyway'); // it cannot be read any more: a change
+  assert.match(ed.text, /^❌ Not saved: EACCES: permission denied$/m);
+  assert.equal(fs.readFileSync(env.rotationPath, 'utf8'), previous);
+});
+
 test('save now: if writing fails, file and draft stay', async (t) => {
   const { env, ed } = await editorOn(t);
   const previous = fs.readFileSync(env.rotationPath, 'utf8');
@@ -3162,7 +3260,7 @@ test('save now: replaces a broken file, the channel gets both versions', async (
     setRotation(env, broken);
     const ed = await edit(env);
     await ed.press('save');
-    assert.match(ed.text, /No differences to the version in force/);
+    assert.match(ed.text, /No differences to the last valid version/);
     await ed.press('savenow');
     assert.equal(ed.text, 'Saved.');
     const post = env.channel.raw.findLast((m) => m.content.startsWith('📝'));
@@ -3296,7 +3394,8 @@ test('/rotation upload: opened in the editor', async (t) => {
   await ed.press('savenow');
   assert.equal(disk(), renderRotation(parse(rotationFile({ timezone: 'Europe/Paris' })).config));
 
-  await ed.upload(disk().replaceAll(' ', '')); // only the formatting differs
+  await ed.upload(disk().replaceAll(' ', ''));
+  assert.match(ed.text, /only the formatting differs/);
   await ed.press('openedit');
   assert.equal(ed.part('save').disabled, true); // the editor would write what is there already
 });
@@ -3330,7 +3429,33 @@ test('/rotation upload: refused files leave no draft', async (t) => {
   await ed.press('zone');
   await ed.type({ zone: 'Europe/Berlin' });
   await ed.upload(JSON.stringify(rotationFile({ timezone: 'Europe/Rome' })));
-  assert.match(ed.text, /unsaved changes.*\/rotation edit/);
+  assert.match(ed.text, /open draft.*\/rotation edit/);
+  assert.equal(draftOf(env).timezone, 'Europe/Berlin');
+});
+
+test('/rotation upload: never throws away what is being edited', async (t) => {
+  const { env, ed } = await uploadEnv(t);
+  const rome = JSON.stringify(rotationFile({ timezone: 'Europe/Rome' }));
+  await ed.command('edit');
+  await ed.press('schedule');
+  await ed.press('entryadd'); // half an entry, the draft itself is unchanged
+  const { token } = env.plugin.editors.get('u1');
+  await ed.upload(rome);
+  assert.match(ed.text, /open draft.*\/rotation edit/);
+  assert.equal(env.plugin.editors.get('u1').token, token);
+  await ed.command('edit');
+  await ed.press('back');
+  await ed.press('back');
+
+  const real = globalThis.fetch;
+  t.after(() => (globalThis.fetch = real));
+  globalThis.fetch = async (...args) => {
+    globalThis.fetch = real;
+    redraft(env, rotationFile({ timezone: 'Europe/Berlin' })); // changed while the file is on its way
+    return real(...args);
+  };
+  await ed.upload(rome);
+  assert.match(ed.text, /open draft.*\/rotation edit/);
   assert.equal(draftOf(env).timezone, 'Europe/Berlin');
 });
 

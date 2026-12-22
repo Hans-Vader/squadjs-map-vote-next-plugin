@@ -57,9 +57,12 @@ instance without `rotationPath` may still be asked; it answers `No rotation here
   **[call]** and with a SquadJS restart. It is independent of the draft of `/nextvote set`; both can be open.
 - Discord drops private messages when the admin restarts Discord. So `/rotation edit` continues an open draft and says
   so: `Your draft from 14:05. Cancel starts over from the file.` The older message then counts as expired. `/rotation
-  upload` refuses while there is a draft with unsaved changes and points to `/rotation edit`. **[call]**
+  upload` refuses while there is a draft with unsaved changes or with a screen other than the overview open, and points
+  to `/rotation edit`. **[call]**
 - A draft carries two references: the **text on the disk** when it was opened, which decides at *Save* whether someone
-  else changed the file, and the **version in force**, which the difference is shown against. Normally they are the same.
+  else changed the file and which the difference is shown against, and the **version in force**, which the difference is
+  shown against if the file on the disk is not valid. The two differ during a vote and for up to a minute after an edit
+  by hand; what the channel is told is always what was changed in the file.
 - What it starts from:
 
 | State of the file | The editor |

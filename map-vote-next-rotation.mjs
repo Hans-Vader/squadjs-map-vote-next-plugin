@@ -189,7 +189,9 @@ function daysText(days) {
 }
 
 // In words, for Discord: 'mon-fri 10:00 → day', 'Narva_RAAS_v1, Harju_RAAS_v1', 'Mestia, Kokan · AAS, RAAS'
-export const entryText = ({ days, from, rotation }) => `${days.length === 7 ? 'daily' : daysText(days)} ${from} → ${rotation ?? 'pause'}`;
+// A rotation called pause is quoted, or it would look like a pause.
+export const entryText = ({ days, from, rotation }) =>
+  `${days.length === 7 ? 'daily' : daysText(days)} ${from} → ${rotation === 'pause' ? '"pause"' : rotation ?? 'pause'}`;
 export const stepText = (step) => (step.layers ? step.layers.join(', ') : `${step.maps.join(', ')} · ${step.modes.join(', ')}`);
 
 // 'map 4 rounds, layer 1 round'; empty = no repeat block

@@ -14,7 +14,7 @@ import {
   editorFile,
   editorView,
   fitLines,
-  isChanged,
+  isInUse,
   listView,
   MAX_FILE,
   newDraft,
@@ -697,11 +697,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async uploadRotation(interaction) {
     const user = interaction.user.id;
-    const old = this.openDraft(user);
-    if (old?.busy) return interaction.editReply(BUSY_TEXT);
-    if (old && !old.upload && isChanged(old)) {
-      return interaction.editReply('You have a draft with unsaved changes. Open it with `/rotation edit`, then save or cancel it.');
-    }
+    const refusal = () => {
+      const old = this.openDraft(user);
+      if (old?.busy) return BUSY_TEXT;
+      return old && !old.upload && isInUse(old) ? 'You have an open draft. Go on with `/rotation edit`, then save or cancel it.' : null;
+    };
+    if (refusal()) return interaction.editReply(refusal());
     const file = interaction.options.getAttachment('file');
     if (file.size > MAX_FILE) return interaction.editReply(`❌ Nothing changed: ${tooLarge(file.size)}.`);
     let upload;
@@ -719,6 +720,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       return interaction.editReply(unsure ? CANNOT_CHECK_TEXT : { content: `❌ The file has errors, nothing changed:\n${text}`, files });
     }
     const disk = await this.readRotationFile();
+    if (refusal()) return interaction.editReply(refusal()); // edited while the file was on its way
     const draft = newEditor({ config, disk, upload, opened: Buffer.isBuffer(disk) ? disk.toString() : null });
     this.editors.set(user, draft);
     await interaction.editReply(editorView(draft, this.editorContext()));
@@ -794,7 +796,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const user = interaction.user.id;
     let draft = this.openDraft(user);
     if (draft?.busy) return interaction.editReply(BUSY_TEXT);
-    if (draft && (isChanged(draft) || draft.screen !== 'overview')) {
+    if (draft && isInUse(draft)) {
       continueEditor(draft);
     } else {
       this.editors.delete(user);
@@ -863,8 +865,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
       Object.assign(draft, { screen: 'conflict', seen: disk });
       return false;
     }
-    const diff = diffRotation(this.rotation, config);
-    const last = this.checkRotation(disk).config ? null : this.state.rotation?.raw;
+    const before = this.checkRotation(disk).config;
+    const diff = diffRotation(before ?? this.rotation, config);
+    const last = before ? null : this.state.rotation?.raw;
     try {
       await this.writeRotationFile(buf, disk);
     } catch (err) {
@@ -884,13 +887,15 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // a broken file, then the last valid version stays in force
   async writeRotationFile(buf, before) {
     const file = this.options.rotationPath;
+    if (before instanceof Error) throw before; // could be written perhaps, but neither checked nor loaded
     try {
       await fs.promises.writeFile(file, buf);
       if (!buf.equals(await fs.promises.readFile(file))) throw new Error('the file was not fully written');
     } catch (err) {
       if (Buffer.isBuffer(before)) await fs.promises.writeFile(file, before).catch(() => {});
-      else if (before === null) await fs.promises.rm(file, { force: true }).catch(() => {});
-      throw err;
+      else await fs.promises.rm(file, { force: true }).catch(() => {});
+      if (sameFile(await this.readRotationFile(), before)) throw err;
+      throw new Error(`${err.message}. The previous content could not be put back, the file on the disk is damaged now.`);
     }
   }
 
@@ -905,10 +910,16 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const open = this.voteOpen();
     const list = this.adminListActive() ? this.state.list : null;
     const trial = (rotation) => {
-      const plugin = Object.assign(Object.create(this), { state: structuredClone(this.state), rotation });
+      const plugin = Object.assign(Object.create(this), { state: structuredClone(this.state) });
       const r = (plugin.state.rotation ??= newRotationState());
-      if (open) plugin.roundStarted((list ?? r.live)?.entries[0]?.split('|')[0] ?? 'unknown', Date.now()); // as if the first one wins
+      const nextRound = () => {
+        plugin.roundStarted((list ?? r.live)?.entries[0]?.split('|')[0] ?? 'unknown', Date.now()); // as if the first one wins
+        if (!open || this.rotationSeen?.ready) plugin.planRotation(); // see rotationNewGame(); a saved file is always ready
+      };
+      if (open) nextRound(); // still with the version in force, the new one is loaded after it
+      plugin.rotation = rotation;
       plugin.planRotation();
+      if (list && !open) nextRound(); // the admin's vote comes first
       const target = plugin.target();
       return { r, target, label: target && oneLine(plugin.rotationLabel(target.kind)) };
     };

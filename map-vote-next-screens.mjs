@@ -303,6 +303,7 @@ export function newEditor({ config, disk, opened = renderRotation(config), mustS
 export const editorFile = (d) => d.upload ?? Buffer.from(renderRotation(d.config)); // what Save now writes
 export const editorText = (d) => editorFile(d).toString();
 export const isChanged = (d) => editorText(d) !== d.opened;
+export const isInUse = (d) => isChanged(d) || d.screen !== 'overview'; // something would be lost without it
 
 // After /rotation edit was run again: the draft goes on in the new message, the older one expires.
 export function continueEditor(d) {
@@ -766,10 +767,11 @@ const SCREENS = {
       ];
       if (!config) return { lines: [], foot: errorLines(errors), rows: buttons(true) };
       if (!isChanged(d) && !d.mustSave) return { lines: ['This is the file already in use, there is nothing to save.'], rows: buttons(true) };
-      const diff = diffRotation(ctx.inForce, config);
+      const before = ctx.check(d.disk).config;
+      const diff = diffRotation(before ?? ctx.inForce, config);
       const { text, files } = diffBlock(diff);
       return {
-        lines: [`**Save ${d.upload ? 'the uploaded file' : 'these changes'}?**`, diff.length ? text : 'No differences to the version in force.'],
+        lines: [`**Save ${d.upload ? 'the uploaded file' : 'these changes'}?**`, diff.length ? text : before ? 'No changes to the rotation, only the formatting differs.' : 'No differences to the last valid version.'],
         foot: ctx.nextVote(config),
         rows: buttons(false),
         files
