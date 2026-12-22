@@ -3354,3 +3354,43 @@ test('editor: a draft too large for the database cannot be saved', async (t) => 
   assert.match(ed.text, /❌ Cannot be saved yet:\n• the file has \d+ KB, at most 32 KB are possible/);
   assert.equal(ed.part('save').disabled, true);
 });
+
+test('editor: a random walk never breaks a screen', async (t) => {
+  let seed = Number(process.env.WALK_SEED ?? 1);
+  const random = () => { // mulberry32: the same walk every time
+    seed = (seed + 0x6d2b79f5) | 0;
+    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+  const any = (list) => list[Math.floor(random() * list.length)];
+  const { env, ed } = await editorOn(t, withSeed({ maps: ['Kokan', 'Mestia'], modes: ['AAS'] }));
+  const screens = new Set();
+  for (let i = 0; i < Number(process.env.WALK ?? 600); i++) {
+    if (!env.plugin.editors.has('u1')) await ed.command('edit');
+    if (ed.modal) {
+      const fields = Object.fromEntries(ed.modal.components.map((r) => [r.components[0].custom_id, any(['', '3', '51', 'UTC', 'Europe/Berlin', '`x`', 'a'.repeat(40), `r${i}`])]));
+      await ed.type(fields);
+      ed.modal = null;
+    } else {
+      const parts = ed.screen.components.flatMap((r) => r.components).filter((c) => !c.disabled);
+      const save = random() < 0.5 && parts.find((c) => c.custom_id.endsWith(':save')); // rarely possible in such a mess
+      const c = save || any(parts);
+      const values = c.type === 3 ? c.options.map((o) => o.value).filter(() => random() < 0.4).slice(0, c.max_values ?? 1) : [];
+      if (c.type === 3 && values.length < (c.min_values ?? 1)) values.push(any(c.options).value);
+      await ed.send(click(c.custom_id, values));
+    }
+    const draft = env.plugin.editors.get('u1');
+    if (!draft) continue;
+    screens.add(draft.screen);
+    const written = editorText(draft);
+    const { config } = parse(written);
+    if (!config) JSON.parse(written);
+    else {
+      assert.deepEqual(diffRotation(draft.config, config), []); // the file says what the draft says
+      assert.deepEqual(parse(renderRotation(config)).config, config); // not compared as text: a rotation named "51" moves to the front
+    }
+  }
+  assert.ok(screens.size >= 11, [...screens].join()); // all but the conflict
+  assert.notEqual(parse(fs.readFileSync(env.rotationPath, 'utf8')).config, null); // whatever was saved is valid
+});

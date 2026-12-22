@@ -70,8 +70,8 @@ folder as a plugin and would crash on them. Then add the plugin to `config.json`
 |---|---|---|---|
 | `discordClient` | yes | `discord` | Discord connector |
 | `database` | yes | `sqlite` | Sequelize connector for the state (table `MapVoteNext_State`) |
-| `channelID` | yes | – | Channel for `/nextvote` and all messages |
-| `adminRoleIDs` | yes | – | Roles allowed to use `/nextvote` |
+| `channelID` | yes | – | Channel for `/nextvote`, `/rotation` and all messages |
+| `adminRoleIDs` | yes | – | Roles allowed to use `/nextvote` and `/rotation` |
 | `layerVotingPath` | yes | – | Path to `LayerVoting.cfg` as the transport sees it: local for `tail`, on the SFTP/FTP server otherwise. `LayerVotingLowPlayers.cfg` and `LayerVotingNight.cfg` are looked for in the same folder |
 | `layerSources` | no | SquadLayerList `main` | `layers.json` URLs; on duplicate `rawName` the first source wins (e.g. add `…/SquadLayerList/main/mods/supermod/layers.json`) |
 | `rotationPath` | no | – | Path of the [rotation](#rotation) file on the machine SquadJS runs on (inside the container, if there is one). Not on the game server, whatever `logReaderMode` says. Empty: no rotation |
@@ -108,13 +108,15 @@ are dropped. A source larger than 32 MB is rejected.
 - `/nextvote status` – phase, active list, backup, last sync; with a rotation also its step, list and next change.
 - `/nextvote reset` – discards the list and restores the default list, or the rotation's list if one is running. Works
   during the vote too.
+- `/rotation edit`, `download`, `upload` – only with `rotationPath`, see [Editing in Discord](#editing-in-discord).
 
 Errors are visible only to the caller. Success messages and status are visible to the whole channel.
 
 ## Rotation
 
 A JSON file says what is up for vote. A **schedule** picks a **rotation** by weekday and time; a rotation is a list of
-**steps**, and each step is one vote. Set `rotationPath` to the file:
+**steps**, and each step is one vote. Set `rotationPath` to the file and edit it by hand or
+[in Discord](#editing-in-discord):
 
 ```json
 {
@@ -192,6 +194,31 @@ Requirements, in addition to those above (`VoteConfig.cfg`):
   rotation waits.
 - Squad blocks repeated factions and units itself: `FactionSkipRounds`, `FactionSetupSkipRounds`.
 - Turn off the AfterSeedLayer plugin if you use `afterSeed`. It fixes the next layer, so there would be no vote.
+
+### Editing in Discord
+
+Everything the file can hold can be edited in Discord too. The file stays the only source, so both ways can be mixed.
+All answers are visible only to you; the channel gets a message when something was saved.
+
+- `/rotation edit` opens a draft of the file: schedule, rotations with their steps, after seed, exclusions, no repeat,
+  time zone. Nothing is written until you press **Save now**.
+  - The draft is checked after every change with the same rules as the file. As long as there is an error, it is listed
+    and *Save* is disabled.
+  - **Save** shows first what will change and what the next vote will be. **Save now** writes the file and puts it into
+    force right away; if a vote is running, right after it.
+  - The channel gets the name, the changes and the previous file as an attachment. To undo a change, send that file back
+    with `/rotation upload`. The bot needs the permission *Attach Files* for this.
+  - If someone else changed the file meanwhile, by hand or in Discord, you are shown the difference and asked before it
+    is overwritten.
+  - A draft lives in memory: it expires 60 minutes after the last click and with a SquadJS restart. If Discord loses the
+    message, run `/rotation edit` again, it goes on with your draft.
+  - If the file has errors or is missing, the editor opens on the last valid version.
+  - The editor writes the file in the format shown above. Your own line breaks and spaces are not kept.
+- `/rotation download` sends the file; if it was rejected, also the errors and the last valid version.
+- `/rotation upload` checks a file (up to 32 KB) and shows the same *Save* screen. It is written exactly as you sent it,
+  unless you press *Open in the editor*. A file with errors is refused.
+
+To rename or copy a rotation, download the file, change it and upload it.
 
 ## Behaviour
 
