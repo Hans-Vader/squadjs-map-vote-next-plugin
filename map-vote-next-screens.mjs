@@ -3,7 +3,7 @@
 // Ends in .mjs on purpose: SquadJS imports every *.js in plugins/ as a plugin.
 import { randomUUID } from 'node:crypto';
 
-import { DAYS, entryText, HISTORY_MAX, layerNames, renderRotation, repeatText, stepText, WEEKDAYS } from './map-vote-next-rotation.mjs';
+import { DAYS, diffRotation, entryText, HISTORY_MAX, layerNames, renderRotation, repeatText, stepText, WEEKDAYS } from './map-vote-next-rotation.mjs';
 
 const NONE = '__none';
 const ALL = '__all';
@@ -281,6 +281,7 @@ export function newEditor({ config, disk, opened = renderRotation(config), mustS
     mustSave,
     banner, // first line of the overview
     notice: '', // shown once
+    seen: undefined, // the file as it was found changed at Save
     screen: 'overview',
     page: 0, // of the screen's long menu
     entry: null, // schedule entry being edited: { at, days, hour, minute, rotation }, at = its position
@@ -313,6 +314,14 @@ export const oneLine = (text, max = 300) => {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 };
 
+// The difference as part of a message. What does not fit is attached in full.
+export function diffBlock(diff) {
+  const lines = diff.map((line) => oneLine(line, Infinity));
+  const text = clipLines(lines.map((line) => oneLine(line)), 1000);
+  const full = lines.join('\n');
+  return { text: `\`\`\`diff\n${text}\n\`\`\``, files: text === full ? [] : [{ attachment: Buffer.from(full), name: 'changes.txt' }] };
+}
+
 // An input window; it must be the first answer to a click. fields: [{ key, label, value, … }]
 const ask = (d, action, title, fields) => ({
   modal: {
@@ -331,6 +340,7 @@ function tryChange(d, ctx, path, change) {
   else d.config = config;
 }
 
+const errorLines = (errors) => (errors.length ? ['❌ Cannot be saved yet:', ...errors.map((e) => `• ${oneLine(e)}`)] : []);
 const go = (d, screen) => void Object.assign(d, { screen, page: 0 });
 
 // A menu over the draft's own lists, with pages. Values are positions: names from the file can be anything.
@@ -364,8 +374,8 @@ const chooseFrom = (shown, before, input) => [
 const factionsOf = (units) => [...units.keys()].sort((a, b) => a.localeCompare(b));
 const twoDigits = (n) => String(n).padStart(2, '0');
 
-// Each screen: `view` returns { lines, rows, foot }, foot = lines that must not be cut off; `on` holds what its buttons
-// and menus do. They change the draft, or return { modal }, { close: last message } or { run: name of a plugin action }.
+// Each screen: `view` returns { lines, rows, foot, files }, foot = lines that must not be cut off; `on` holds what its buttons
+// and menus do. They change the draft, or return { modal }, { close: last message } or { run: 'save' | 'download' }.
 const SCREENS = {
   overview: {
     view(d, ctx) {
@@ -389,7 +399,7 @@ const SCREENS = {
       }
       return {
         lines,
-        foot: errors.length ? ['❌ Cannot be saved yet:', ...errors.map((e) => `• ${oneLine(e)}`)] : [],
+        foot: errorLines(errors),
         rows: [
           row(
             button(d, 'schedule', 'Schedule', { style: 1 }),
@@ -406,7 +416,8 @@ const SCREENS = {
       zoneset: (d, { input, ctx }) => tryChange(d, ctx, 'timezone', (config) => (config.timezone = input.getTextInputValue('zone').trim())),
       cancel: () => ({ close: 'Cancelled.' }),
       schedule: (d) => go(d, 'schedule'),
-      rotations: (d) => go(d, 'rotations')
+      rotations: (d) => go(d, 'rotations'),
+      save: (d) => go(d, 'save')
     }
   },
 
@@ -723,6 +734,66 @@ const SCREENS = {
       },
       dropno: (d) => go(d, 'rotation')
     }
+  },
+
+  save: {
+    view(d, ctx) {
+      const { config, errors } = ctx.check(editorText(d));
+      const buttons = (disabled) => [
+        row(
+          button(d, 'savenow', 'Save now', { style: 3, disabled }),
+          ...(d.notice ? [button(d, 'mydraft', 'Download my draft')] : []), // saving failed
+          button(d, 'back', 'Back')
+        )
+      ];
+      if (!config) return { lines: [], foot: errorLines(errors), rows: buttons(true) };
+      const diff = diffRotation(ctx.inForce, config);
+      const { text, files } = diffBlock(diff);
+      return {
+        lines: diff.length ? ['**Save these changes?**', text] : ['**Save the file?** No differences to the version in force.'],
+        foot: ctx.nextVote(config),
+        rows: buttons(false),
+        files
+      };
+    },
+    on: {
+      savenow: () => ({ run: 'save' }),
+      mydraft: () => ({ run: 'download' }),
+      back: (d) => go(d, 'overview')
+    }
+  },
+
+  // someone else changed the file since the draft was opened: d.seen instead of d.disk
+  conflict: {
+    view(d, ctx) {
+      const { config } = ctx.check(editorText(d));
+      const now = ctx.check(d.seen);
+      const diff = now.config && config ? diffRotation(now.config, config) : [];
+      const { text, files } = diffBlock(diff);
+      const found =
+        d.seen === null
+          ? ['It was deleted. Saving creates it again.']
+          : now.config
+          ? diff.length
+            ? ['Saving anyway would change it like this:', text]
+            : ['Its content is the same as in your draft, only the formatting differs.']
+          : ['It has errors now:', ...now.errors.map((e) => `• ${oneLine(e)}`)];
+      return {
+        lines: ['The file was changed since you opened it.', ...found],
+        rows: [
+          row(button(d, 'anyway', 'Save anyway', { style: 4 }), button(d, 'mydraft', 'Download my draft'), button(d, 'back', 'Back'))
+        ],
+        files
+      };
+    },
+    on: {
+      anyway(d) {
+        d.disk = d.seen; // yes to exactly this version
+        return { run: 'save' };
+      },
+      mydraft: () => ({ run: 'download' }),
+      back: (d) => go(d, 'save')
+    }
   }
 };
 
@@ -732,13 +803,15 @@ function moveStep(d, by) {
   d.step += by;
 }
 
-// ctx: { index, check(text) → { config, errors }, now: { text, step } | null, sourceMissing }
+// ctx: { index, check(text) → { config, errors }, now: { text, step } | null, sourceMissing, inForce: config | null,
+//        nextVote(config) → lines }
 export function editorView(d, ctx) {
-  const { lines, rows, foot = [] } = SCREENS[d.screen].view(d, ctx);
+  const { lines, rows, foot = [], files = [] } = SCREENS[d.screen].view(d, ctx);
   const end = foot.length ? `\n${clipLines(foot, 1000)}` : '';
   return {
     content: clipLines([...(d.notice ? d.notice.split('\n') : []), ...lines], 2000 - end.length) + end,
     components: rows,
+    files,
     attachments: [] // takes files of the screen before off the message
   };
 }

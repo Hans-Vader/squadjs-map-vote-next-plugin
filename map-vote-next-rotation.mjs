@@ -227,6 +227,43 @@ export function renderRotation({ timezone, schedule, rotations }) {
   return `${block('{', lines, '}', '')}\n`;
 }
 
+// What differs between two lists of { label, text }, as '- label: text' and '+ label: text'. By longest common
+// subsequence, so something put in between is one line although everything behind it gets a new number.
+function listDiff(a, b) {
+  const common = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      common[i][j] = a[i].text === b[j].text ? common[i + 1][j + 1] + 1 : Math.max(common[i + 1][j], common[i][j + 1]);
+    }
+  }
+  const lines = [];
+  for (let i = 0, j = 0; i < a.length || j < b.length; ) {
+    if (i < a.length && j < b.length && a[i].text === b[j].text) i++, j++;
+    else if (j === b.length || (i < a.length && common[i + 1][j] >= common[i][j + 1])) lines.push(`- ${a[i].label}: ${a[i++].text}`);
+    else lines.push(`+ ${b[j].label}: ${b[j++].text}`);
+  }
+  return lines;
+}
+
+// The difference between two configs in plain words, one line per setting, schedule entry and step. before: null = none
+export function diffRotation(before, after) {
+  const parts = (config) => {
+    const one = (label, text) => (text ? [{ label, text }] : []);
+    return new Map([
+      ['time zone', one('time zone', config?.timezone)],
+      ['schedule', (config?.schedule ?? []).map((entry) => ({ label: 'schedule', text: entryText(entry) })).sort((a, b) => (a.text < b.text ? -1 : 1))],
+      ...[...(config?.rotations ?? [])].flatMap(([name, { exclude, noRepeat, afterSeed, steps }]) => [
+        [`exclude ${name}`, one(`${name}, exclusions`, exclude.join(', '))],
+        [`noRepeat ${name}`, one(`${name}, no repeat`, repeatText(noRepeat))],
+        [`afterSeed ${name}`, one(`${name}, after seed`, afterSeed && stepText(afterSeed))],
+        [`steps ${name}`, steps.map((step, i) => ({ label: `${name}, step ${i + 1}`, text: stepText(step) }))]
+      ])
+    ]);
+  };
+  const [a, b] = [parts(before), parts(after)];
+  return [...new Set([...a.keys(), ...b.keys()])].flatMap((key) => listDiff(a.get(key) ?? [], b.get(key) ?? []));
+}
+
 const WEEK = 7 * 1440;
 
 // Weekday (0 = Sunday), minutes since midnight and date of a moment in a time zone.

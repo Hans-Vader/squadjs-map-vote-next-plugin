@@ -5,11 +5,13 @@ import Sequelize from 'sequelize';
 import { Events, MessageFlags } from 'discord.js';
 
 import DiscordBasePlugin from './discord-base-plugin.js';
-import { activeEntry, drawStep, entryText, hitsRepeat, HISTORY_MAX, MAYBE_MISSING, parseRotation } from './map-vote-next-rotation.mjs';
+import { activeEntry, diffRotation, drawStep, entryText, hitsRepeat, HISTORY_MAX, MAYBE_MISSING, parseRotation } from './map-vote-next-rotation.mjs';
 import {
   clipLines,
   continueEditor,
+  diffBlock,
   editorClick,
+  editorText,
   editorView,
   isChanged,
   listView,
@@ -69,6 +71,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const numbered = (entries) => entries.map((e, i) => `${i + 1}. \`${e}\``);
 const sameJson = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 const listText = (entries) => entries.map((e) => `\`${e}\``).join(', ');
+
+// Two reads of the rotation file, see readRotationFile(): still the same?
+const sameFile = (a, b) => (Buffer.isBuffer(a) && Buffer.isBuffer(b) ? a.equals(b) : a === b || (a instanceof Error && b instanceof Error && a.message === b.message));
+
+// state.rotation before anything ran; raw = text of the last valid file
+const newRotationState = () => ({ raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, draw: null, seedKey: null, seedDraw: null, live: null, posted: null, exclude: null, liveExclude: null, ended: null });
 
 // sources: one array of layers.json `Maps` entries per source, in priority order.
 export function buildLayerIndex(sources) {
@@ -703,7 +711,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
       index: this.layers,
       check: (text) => this.checkRotation(text),
       now: this.runningEntry(),
-      sourceMissing: this.sourceIndexes.size < this.sources.length
+      sourceMissing: this.sourceIndexes.size < this.sources.length,
+      inForce: this.rotation,
+      nextVote: (config) => this.nextVote(config)
     };
   }
 
@@ -754,7 +764,110 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.editors.delete(user);
       return interaction.update({ content: result.close, components: [], attachments: [] });
     }
+    if (result?.run === 'download') {
+      const files = [{ attachment: Buffer.from(editorText(draft)), name: 'rotation.json' }];
+      return interaction.reply({ content: 'Your draft. It is not saved.', files, flags: MessageFlags.Ephemeral });
+    }
+    if (result?.run === 'save') return this.saveEditor(interaction, draft);
     await interaction.update(editorView(draft, ctx));
+  }
+
+  async saveEditor(interaction, draft) {
+    draft.busy = true; // before the first await, so a second click sees it
+    try {
+      await interaction.deferUpdate();
+      const name = interaction.member?.displayName ?? interaction.user.username;
+      if (await this.enqueue(() => this.saveRotation(draft, name))) {
+        this.editors.delete(interaction.user.id);
+        const content = this.voteOpen() ? 'Saved. It applies after this vote.' : 'Saved.';
+        return await interaction.editReply({ content, components: [], attachments: [] });
+      }
+      draft.rev++;
+      await interaction.editReply(editorView(draft, this.editorContext()));
+    } finally {
+      draft.busy = false;
+    }
+  }
+
+  // Runs in the queue. false = nothing saved, the draft's screen says why.
+  async saveRotation(draft, name) {
+    const buf = Buffer.from(editorText(draft));
+    const { config } = this.checkRotation(buf);
+    if (!config) {
+      draft.screen = 'save'; // lists the errors
+      return false;
+    }
+    const disk = await this.readRotationFile();
+    if (!sameFile(disk, draft.disk)) {
+      Object.assign(draft, { screen: 'conflict', seen: disk });
+      return false;
+    }
+    const diff = diffRotation(this.rotation, config);
+    const last = this.checkRotation(disk).config ? null : this.state.rotation?.raw;
+    try {
+      await this.writeRotationFile(buf, disk);
+    } catch (err) {
+      Object.assign(draft, { screen: 'save', notice: `❌ Not saved: ${oneLine(err.message)}` });
+      return false;
+    }
+    const { text, files } = diffBlock(diff);
+    if (last) files.unshift({ attachment: Buffer.from(last), name: 'rotation-last-valid.json' });
+    if (disk?.length) files.unshift({ attachment: disk, name: 'rotation-before.json' }); // Discord refuses empty files
+    await this.notify(diff.length ? `📝 ${name} changed the rotation:\n${text}` : `📝 ${name} saved the rotation file again, without changes to the rotation.`, files);
+    await this.rotationTick(); // in force now, not within a minute
+    return true;
+  }
+
+  // Reads the file back. If anything fails, what was there before comes back as far as possible.
+  // ponytail: no temp file + rename, that fails if only the file is mounted into a container; a crash in between leaves
+  // a broken file, then the last valid version stays in force
+  async writeRotationFile(buf, before) {
+    const file = this.options.rotationPath;
+    try {
+      await fs.promises.writeFile(file, buf);
+      if (!buf.equals(await fs.promises.readFile(file))) throw new Error('the file was not fully written');
+    } catch (err) {
+      if (Buffer.isBuffer(before)) await fs.promises.writeFile(file, before).catch(() => {});
+      else if (before === null) await fs.promises.rm(file, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  // The vote at the end of the round runs, or may still run because nobody saw the next round start.
+  voteOpen() {
+    return this.locked() || Boolean(this.state.rotation?.ended);
+  }
+
+  // What the next vote will be if `config` is saved, for the Save screen. A trial run on a copy of the state by the code
+  // that does it for real, for the version in force as well, so only what the change does is called a change.
+  nextVote(config) {
+    const open = this.voteOpen();
+    const list = this.adminListActive() ? this.state.list : null;
+    const trial = (rotation) => {
+      const plugin = Object.assign(Object.create(this), { state: structuredClone(this.state), rotation });
+      const r = (plugin.state.rotation ??= newRotationState());
+      if (open) plugin.roundStarted((list ?? r.live)?.entries[0]?.split('|')[0] ?? 'unknown', Date.now()); // as if the first one wins
+      plugin.planRotation();
+      const target = plugin.target();
+      return { r, target, label: target && oneLine(plugin.rotationLabel(target.kind)) };
+    };
+    const [old, now] = [trial(this.rotation), trial(config)];
+    const key = now.target?.kind === 'seed' ? 'seedKey' : 'stepKey';
+    let line;
+    if (!now.target) line = old.target ? 'the default list, the rotation pauses.' : 'the default list, no change.';
+    else if (now.r.entry !== (this.state.rotation?.entry ?? null)) {
+      const starts = `${oneLine(now.r.name)} starts at step 1.`;
+      line = now.target.kind === 'seed' ? `${now.label}. Then ${starts}` : starts;
+    } else if (old.target?.kind !== now.target.kind) line = old.target ? `${now.label} instead of ${old.label}.` : `${now.label}.`;
+    else if (old.r[key] === now.r[key]) line = `${now.label} – no change.`;
+    else line = `${now.label} – ${'maps' in JSON.parse(now.r[key]) ? 'a new list is drawn' : 'its list changes'}.`;
+
+    if (list && !list.roundEndedAt) line = `the list of ${oneLine(list.setterName)}, no change. Then: ${line}`;
+    const lines = [`Next vote: ${line}${open ? ' Applies after this vote.' : ''}`];
+    if (!sameJson(old.r.exclude, now.r.exclude)) {
+      lines.push(open ? "The exclusions change then too, also for an admin's list." : "Exclusions change right away, also for an admin's list.");
+    }
+    return lines;
   }
 
   // ---- queue, database, messages ----
@@ -797,12 +910,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
   }
 
-  async notify(text) {
+  async notify(text, files = []) {
     try {
       // Only <@user> pings: an admin's display name must not reach @everyone, @here or roles.
-      await this.sendDiscordMessage({ content: clipLines(text.split('\n')), allowedMentions: { parse: ['users'] } });
+      await this.sendDiscordMessage({ content: clipLines(text.split('\n')), allowedMentions: { parse: ['users'] }, ...(files.length && { files }) });
     } catch (err) {
       this.verbose(1, `Discord message failed: ${err.message}`);
+      // the bot may lack the permission to attach files
+      if (files.length) await this.notify(`${text}\n⚠️ ${files.map((f) => f.name).join(', ')} could not be attached (${err.message}).`);
     }
   }
 
@@ -1208,7 +1323,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Returns false if nothing can be said yet because layers are missing; the list on the server stays then.
   async loadRotationFile() {
     const file = this.options.rotationPath;
-    const r = (this.state.rotation ??= { raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, draw: null, seedKey: null, seedDraw: null, live: null, posted: null, exclude: null, liveExclude: null, ended: null });
+    const r = (this.state.rotation ??= newRotationState());
     const text = await fs.promises.readFile(file, 'utf8').catch((err) => err);
     const seen = String(text);
     if (this.rotationSeen?.text === seen && this.rotationSeen.layers === this.layers) return this.rotationSeen.ready;

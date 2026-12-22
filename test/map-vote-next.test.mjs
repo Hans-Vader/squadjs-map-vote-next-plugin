@@ -63,7 +63,7 @@ for (const f of ['map-vote-next.js', 'map-vote-next-rotation.mjs', 'map-vote-nex
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { parseRotation, activeEntry, drawStep, hitsRepeat, renderRotation } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
+const { parseRotation, activeEntry, drawStep, hitsRepeat, renderRotation, diffRotation } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
 const { sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView, pickerStep, editorText } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-screens.mjs')));
 const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, renderExclusions, ownExclusions, isMarked, sameRound, noBackupReason, parseSizeKm } = mod;
 
@@ -2830,4 +2830,379 @@ test('editor: exclusions with more than 24 factions', async (t) => {
   await ed.choose('ruleu', 'Armored');
   await ed.press('ruleadd');
   assert.deepEqual(draftOf(env).rotations.big.exclude, ['F40+Armored']);
+});
+
+test('diffRotation: one line per setting, schedule entry and step', () => {
+  const before = JSON.parse(STYLE);
+  const diff = (change) => {
+    const after = structuredClone(before);
+    change(after);
+    return diffRotation(parse(before).config, parse(after).config);
+  };
+  const { evening } = before.rotations;
+  assert.deepEqual(diff(() => {}), []);
+  assert.deepEqual(diff((f) => (f.timezone = 'UTC')), ['- time zone: Europe/Berlin', '+ time zone: UTC']);
+  assert.deepEqual(diff((f) => f.schedule.reverse()), []); // the order means nothing
+  assert.deepEqual(diff((f) => f.schedule.splice(0, 1, { days: 'sun', from: '20:00', rotation: 'day' })), [
+    '- schedule: mon-fri 10:00 → day',
+    '+ schedule: sun 20:00 → day'
+  ]);
+  assert.deepEqual(diff((f) => (f.rotations.evening.steps[1].layers = ['Harju_RAAS_v1'])), [
+    '- evening, step 2: Harju_RAAS_v1|RGF+Armored|+AirAssault',
+    '+ evening, step 2: Harju_RAAS_v1'
+  ]);
+  assert.deepEqual(diff((f) => f.rotations.evening.steps.unshift({ layers: ['Narva_RAAS_v1'] })), ['+ evening, step 1: Narva_RAAS_v1']); // the others only move
+  assert.deepEqual(diff((f) => f.rotations.evening.steps.reverse()).length, 2);
+  assert.deepEqual(diff((f) => Object.assign(f.rotations.evening, { exclude: undefined, noRepeat: { map: 1 }, afterSeed: { maps: ['Kokan'], modes: ['AAS'] } })), [
+    '- evening, exclusions: CAF+Armored, +AirAssault',
+    '- evening, no repeat: map 4 rounds, layer 10 rounds',
+    '+ evening, no repeat: map 1 round',
+    '- evening, after seed: Harju_RAAS_v1',
+    '+ evening, after seed: Kokan · AAS'
+  ]);
+  assert.deepEqual(diff((f) => Object.assign(f, { schedule: f.schedule.slice(1), rotations: { evening, new: { steps: [{ layers: ['Narva_RAAS_v1'] }] } } })), [
+    '- schedule: mon-fri 10:00 → day',
+    '- day, step 1: Narva_RAAS_v1, Kokan_AAS_v1',
+    '+ new, step 1: Narva_RAAS_v1'
+  ]);
+  assert.deepEqual(diffRotation(null, parse(rotationFile({ schedule: [], rotations: {} })).config), ['+ time zone: UTC']);
+});
+
+// Puts a whole new content into the open draft, as many clicks would.
+const redraft = (env, file) => (env.plugin.editors.get('u1').config = parse(file).config);
+const withEvening = (over) => {
+  const file = rotationFile();
+  Object.assign(file.rotations.evening, over);
+  return file;
+};
+const STEPS = rotationFile().rotations.evening.steps;
+const nextLine = (ed) => /^Next vote: (.*)$/m.exec(ed.text)?.[1];
+const afterVote = async (env, layer) => {
+  await env.plugin.onRoundEnded();
+  await newGame(env, layer);
+};
+
+test('save: the line about the next vote says what then happens', async (t) => {
+  clock(t, EVE);
+  const SEED = { layers: ['Skorpo_RAAS_v1'] };
+  const cases = [
+    {
+      name: 'another rotation changes',
+      to: rotationFile({ rotations: { ...rotationFile().rotations, day: { steps: [{ layers: ['Skorpo_RAAS_v1'] }] } } }),
+      says: 'evening, step 1/2 – no change.',
+      list: ['Kokan_AAS_v1', 'Mestia_AAS_v1']
+    },
+    { name: 'fixed list', to: withEvening({ steps: [{ layers: ['Narva_RAAS_v1'] }, STEPS[1]] }), says: 'evening, step 1/2 – its list changes.', list: ['Narva_RAAS_v1'] },
+    { name: 'maps', to: withEvening({ steps: [{ maps: ['Skorpo'], modes: ['RAAS'] }] }), says: 'evening, step 1/1 – a new list is drawn.', list: ['Skorpo_RAAS_v1'] },
+    {
+      name: 'the running schedule entry',
+      before: (env) => afterVote(env, 'Mestia_AAS_v1'), // on step 2 now
+      to: rotationFile({ schedule: [{ from: '15:00', rotation: 'evening' }] }),
+      says: 'evening starts at step 1.',
+      list: ['Kokan_AAS_v1', 'Mestia_AAS_v1']
+    },
+    {
+      name: 'the step was not touched',
+      before: (env) => afterVote(env, 'Mestia_AAS_v1'),
+      to: withEvening({ steps: [{ layers: ['Narva_RAAS_v1'] }, STEPS[1]] }),
+      says: 'evening, step 2/2 – no change.',
+      list: ['Harju_RAAS_v1']
+    },
+    { name: 'pause', to: rotationFile({ schedule: [{ from: '00:00', rotation: null }] }), says: 'the default list, the rotation pauses.', file: ORIGINAL },
+    { name: 'still paused', from: PAUSE(), to: withEvening({}), change: (f) => (f.schedule = [{ from: '01:00', rotation: null }]), says: 'the default list, no change.', file: ORIGINAL },
+    { name: 'end of a pause', from: PAUSE(), to: rotationFile(), says: 'evening starts at step 1.', list: ['Kokan_AAS_v1', 'Mestia_AAS_v1'] },
+    {
+      name: 'after seed, its own list',
+      from: withEvening({ afterSeed: SEED }),
+      env: { currentMap: SEEDING },
+      to: withEvening({ afterSeed: { layers: ['Narva_RAAS_v1'] } }),
+      says: 'evening, after seed – its list changes.',
+      list: ['Narva_RAAS_v1']
+    },
+    { name: 'after seed is new', env: { currentMap: SEEDING }, to: withEvening({ afterSeed: SEED }), says: 'evening, after seed instead of evening, step 1/2.', list: ['Skorpo_RAAS_v1'] },
+    { name: 'after seed is gone', from: withEvening({ afterSeed: SEED }), env: { currentMap: SEEDING }, to: rotationFile(), says: 'evening, step 1/2 instead of evening, after seed.', list: ['Kokan_AAS_v1', 'Mestia_AAS_v1'] },
+    {
+      name: 'an entry starts during a seed round',
+      from: PAUSE(),
+      env: { currentMap: SEEDING },
+      to: withEvening({ afterSeed: SEED }),
+      says: 'evening, after seed. Then evening starts at step 1.',
+      list: ['Skorpo_RAAS_v1']
+    },
+    {
+      name: 'list of an admin',
+      before: (env) => setVia(env, ['Harju_AAS_v1']),
+      to: withEvening({ steps: [{ layers: ['Narva_RAAS_v1'] }] }),
+      says: 'the list of Admin, no change. Then: evening, step 1/1 – its list changes.',
+      list: ['Harju_AAS_v1'],
+      then: async (env) => {
+        await afterVote(env, 'Harju_AAS_v1');
+        assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+      }
+    },
+    {
+      name: 'a vote is running',
+      before: (env) => env.plugin.onRoundEnded(),
+      to: withEvening({ steps: [STEPS[0], { layers: ['Narva_RAAS_v1'] }] }),
+      says: 'evening, step 2/2 – its list changes. Applies after this vote.',
+      list: ['Kokan_AAS_v1', 'Mestia_AAS_v1'], // not touched during the vote
+      then: async (env) => {
+        await newGame(env, 'Kokan_AAS_v1');
+        assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+      }
+    },
+    {
+      name: 'the vote on the list of an admin is running',
+      before: async (env) => {
+        await setVia(env, ['Harju_AAS_v1']);
+        await env.plugin.onRoundEnded();
+      },
+      to: withEvening({ steps: [{ layers: ['Narva_RAAS_v1'] }] }),
+      says: 'evening, step 1/1 – its list changes. Applies after this vote.',
+      list: ['Harju_AAS_v1'],
+      then: async (env) => {
+        await newGame(env, 'Harju_AAS_v1');
+        assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+      }
+    },
+    {
+      name: 'the vote after a seed round is running',
+      from: withEvening({ afterSeed: SEED }),
+      env: { currentMap: SEEDING },
+      before: (env) => env.plugin.onRoundEnded(),
+      to: withEvening({ afterSeed: { layers: ['Narva_RAAS_v1'] } }),
+      says: 'evening, step 1/2 – no change. Applies after this vote.',
+      list: ['Skorpo_RAAS_v1'],
+      then: async (env) => {
+        await newGame(env, 'Skorpo_RAAS_v1');
+        assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+      }
+    }
+  ];
+  for (const c of cases) {
+    const env = await rotEnv(EVE, { rotation: c.from ?? rotationFile(), ...c.env });
+    t.after(() => env.plugin.unmount());
+    await c.before?.(env);
+    const ed = await edit(env);
+    const to = structuredClone(c.to);
+    c.change?.(to);
+    redraft(env, to);
+    await ed.command('edit'); // shows the changed draft
+    const state = JSON.stringify(env.plugin.state);
+    await ed.press('save');
+    assert.equal(nextLine(ed), c.says, c.name);
+    assert.equal(JSON.stringify(env.plugin.state), state, `${c.name}: the trial run leaves no trace`);
+    await ed.press('savenow');
+    assert.match(ed.text, /^Saved\./, c.name);
+    assert.equal(env.file(), c.file ?? listFile(...c.list), c.name);
+    await c.then?.(env);
+  }
+});
+
+test('save: exclusions change right away, also for the list of an admin', async (t) => {
+  clock(t, EVE);
+  const env = await exclEnv();
+  t.after(() => env.plugin.unmount());
+  await setVia(env, ['Harju_AAS_v1']);
+  const ed = await edit(env);
+  redraft(env, withExclude(['RGF']));
+  await ed.command('edit');
+  await ed.press('save');
+  assert.match(ed.text, /^Exclusions change right away, also for an admin's list\.$/m);
+  assert.match(ed.text, /- evening, exclusions: CAF\n\+ evening, exclusions: RGF/);
+  await ed.press('savenow');
+  assert.equal(fs.readFileSync(exclPath(env), 'utf8'), exclLive('RGF'));
+  await env.plugin.onRoundEnded();
+  await ed.command('edit');
+  redraft(env, withExclude(['CAF']));
+  await ed.command('edit');
+  await ed.press('save');
+  assert.doesNotMatch(ed.text, /right away/); // not during a vote
+  assert.match(ed.text, /exclusions change/i);
+});
+
+test('save now: writes, tells the channel, is in force at once', async (t) => {
+  const { env, ed } = await editorOn(t);
+  const previous = fs.readFileSync(env.rotationPath);
+  await ed.press('rotations');
+  await ed.choose('rotation', 'evening');
+  await ed.press('step', '0');
+  await ed.press('stepedit');
+  await ed.press('pick:rm');
+  await ed.press('pick:rmpick', '1');
+  await ed.press('pick:rmyes');
+  await ed.press('pick:set');
+  await ed.press('back');
+  await ed.press('back');
+  await ed.press('save');
+  assert.match(ed.text, /```diff\n- evening, step 1: Kokan_AAS_v1, Mestia_AAS_v1\n\+ evening, step 1: Kokan_AAS_v1\n```/);
+  assert.deepEqual(fs.readFileSync(env.rotationPath), previous); // Save alone writes nothing
+  await ed.press('back');
+  await ed.press('save');
+  const n = env.channel.raw.length;
+  await ed.press('savenow');
+  assert.deepEqual([ed.text, ed.screen.components, env.plugin.editors.size], ['Saved.', [], 0]);
+  const wanted = withEvening({ steps: [{ layers: ['Kokan_AAS_v1'] }, STEPS[1]] });
+  assert.equal(fs.readFileSync(env.rotationPath, 'utf8'), renderRotation(parse(wanted).config));
+  const [post, loaded, next] = env.channel.raw.slice(n);
+  assert.match(post.content, /^📝 Admin changed the rotation:\n```diff\n- evening, step 1: Kokan_AAS_v1, Mestia_AAS_v1\n\+ /);
+  assert.deepEqual(post.files, [{ attachment: previous, name: 'rotation-before.json' }]);
+  assert.match(loaded.content, /Rotation file loaded: evening, step 1\/2/);
+  assert.match(next.content, /Next vote \(evening, step 1\/2\):\n1\. `Kokan_AAS_v1`$/);
+  assert.equal(env.channel.raw.length, n + 3);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1'));
+  await tick(env);
+  assert.equal(env.channel.raw.length, n + 3); // nothing left to say
+});
+
+test('save now: a double click saves once', async (t) => {
+  const { env, ed } = await editorOn(t);
+  redraft(env, rotationFile({ timezone: 'Europe/Berlin' }));
+  await ed.command('edit');
+  await ed.press('save');
+  const button = ed.part('savenow').custom_id;
+  const [a, b] = [click(button), click(button)];
+  await Promise.all([env.plugin.onInteraction(a), env.plugin.onInteraction(b)]);
+  assert.match(text(a), /Saved/);
+  assert.match(text(b), /Still working/);
+  assert.equal(env.channel.sent.filter((m) => m.startsWith('📝')).length, 1);
+});
+
+test('save now: a file changed meanwhile is not overwritten unasked', async (t) => {
+  const { env, ed } = await editorOn(t);
+  const berlin = rotationFile({ timezone: 'Europe/Berlin' });
+  const mine = renderRotation(parse(berlin).config);
+  const disk = () => fs.readFileSync(env.rotationPath, 'utf8');
+  redraft(env, berlin);
+  await ed.command('edit');
+  const other = editorOf(env, 'u2');
+  await other.command('edit');
+  await other.press('zone');
+  await other.type({ zone: 'Europe/Paris' });
+  await other.press('save');
+  await other.press('savenow');
+  const paris = disk();
+  assert.match(paris, /Paris/);
+
+  await ed.press('save');
+  await ed.press('savenow');
+  assert.match(ed.text, /^The file was changed since you opened it\./);
+  assert.match(ed.text, /- time zone: Europe\/Paris\n\+ time zone: Europe\/Berlin/);
+  assert.equal(disk(), paris);
+  await ed.press('back');
+  await ed.press('savenow');
+  assert.match(ed.text, /was changed/); // asked again, Back was no yes
+  setRotation(env, rotationFile({ timezone: 'Europe/Rome' }));
+  await ed.press('anyway'); // yes to Paris is no yes to Rome
+  assert.match(ed.text, /- time zone: Europe\/Rome/);
+  assert.match(disk(), /Rome/);
+  setRotation(env, berlin); // another formatting, the same content
+  await ed.press('anyway');
+  assert.match(ed.text, /formatting/);
+  assert.doesNotMatch(ed.text, /```/);
+  setRotation(env, '{ broken');
+  await ed.press('anyway');
+  assert.match(ed.text, /errors now/);
+  assert.match(ed.text, /not valid JSON/);
+  fs.rmSync(env.rotationPath);
+  await ed.press('anyway');
+  assert.match(ed.text, /deleted/);
+  await ed.press('mydraft');
+  assert.deepEqual([ed.files[0].name, ed.files[0].attachment.toString()], ['rotation.json', mine]);
+  assert.equal(fs.existsSync(env.rotationPath), false);
+  await ed.press('anyway');
+  assert.equal(ed.text, 'Saved.');
+  assert.equal(disk(), mine);
+});
+
+test('save now: if writing fails, file and draft stay', async (t) => {
+  const { env, ed } = await editorOn(t);
+  const previous = fs.readFileSync(env.rotationPath, 'utf8');
+  redraft(env, rotationFile({ timezone: 'Europe/Berlin' }));
+  await ed.command('edit');
+  await ed.press('save');
+  const real = fs.promises.writeFile;
+  t.after(() => (fs.promises.writeFile = real));
+  const faults = ['ENOSPC: no space left', 'none', 'silent', 'none']; // each second write puts the old file back
+  fs.promises.writeFile = async (file, data) => {
+    const fault = file === env.rotationPath ? faults.shift() ?? 'none' : 'none';
+    await real(file, fault === 'none' ? data : data.subarray(0, 20));
+    if (fault.startsWith('ENOSPC')) throw new Error(fault);
+  };
+  const n = env.channel.sent.length;
+  for (const reason of [/^❌ Not saved: ENOSPC/, /^❌ Not saved: .*not fully written/]) {
+    await ed.press('savenow');
+    assert.match(ed.text, reason);
+    assert.equal(fs.readFileSync(env.rotationPath, 'utf8'), previous);
+  }
+  await ed.press('mydraft');
+  assert.match(ed.files[0].attachment.toString(), /Berlin/);
+  assert.equal(env.channel.sent.length, n);
+  await ed.press('savenow');
+  assert.equal(ed.text, 'Saved.');
+  assert.match(fs.readFileSync(env.rotationPath, 'utf8'), /Berlin/);
+});
+
+test('save now: a new file that could not be written is not left behind', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { rotation: undefined, extra: { rotationPath: path.join(path.dirname(noFile()), 'no-folder', 'rotation.json') } });
+  t.after(() => env.plugin.unmount());
+  const ed = await edit(env);
+  await ed.press('save');
+  assert.equal(nextLine(ed), 'the default list, no change.');
+  await ed.press('savenow');
+  assert.match(ed.text, /^❌ Not saved: ENOENT/);
+  assert.ok(ed.part('savenow'));
+});
+
+test('save now: replaces a broken file, the channel gets both versions', async (t) => {
+  const { env } = await editorOn(t);
+  const inForce = fs.readFileSync(env.rotationPath, 'utf8');
+  for (const [broken, names] of [['{ broken', ['rotation-before.json', 'rotation-last-valid.json']], ['', ['rotation-last-valid.json']]]) { // Discord refuses empty files
+    setRotation(env, broken);
+    const ed = await edit(env);
+    await ed.press('save');
+    assert.match(ed.text, /No differences to the version in force/);
+    await ed.press('savenow');
+    assert.equal(ed.text, 'Saved.');
+    const post = env.channel.raw.findLast((m) => m.content.startsWith('📝'));
+    assert.deepEqual(post.files.map((f) => f.name), names);
+    assert.ok(post.files.every((f) => f.attachment.length));
+    assert.deepEqual(parse(post.files.at(-1).attachment.toString()).config, parse(inForce).config);
+    assert.equal(env.plugin.rotationError, null);
+  }
+});
+
+test('save: a long difference is cut in the message and attached in full', async (t) => {
+  const long = (map) => withEvening({ steps: Array.from({ length: 30 }, () => ({ layers: ['Kokan_AAS_v1', 'Kokan_RAAS_v1', 'Harju_AAS_v1', 'Harju_RAAS_v1', 'Harju_Invasion_v1', `${map}_RAAS_v1`] })) });
+  const { env, ed } = await editorOn(t, long('Narva'));
+  redraft(env, long('Skorpo'));
+  await ed.command('edit');
+  await ed.press('save');
+  assert.match(ed.text, /… and \d+ more/);
+  assert.equal(nextLine(ed), 'evening, step 1/30 – its list changes.'); // never cut off
+  assert.equal(ed.files[0].name, 'changes.txt');
+  assert.equal(ed.files[0].attachment.toString().split('\n').length, 60);
+  await ed.press('back');
+  assert.deepEqual([ed.files, ed.screen.attachments], [[], []]); // the file leaves the message
+  await ed.press('save');
+  await ed.press('savenow');
+  const post = env.channel.raw.find((m) => m.content.startsWith('📝'));
+  assert.deepEqual(post.files.map((f) => f.name), ['rotation-before.json', 'changes.txt']);
+});
+
+test('save now: a bot that may not attach files still tells the channel', async (t) => {
+  const { env, ed } = await editorOn(t);
+  const { send } = env.channel;
+  env.channel.send = async (m) => {
+    if (m.files) throw new Error('Missing Permissions');
+    return send(m);
+  };
+  redraft(env, rotationFile({ timezone: 'Europe/Berlin' }));
+  await ed.command('edit');
+  await ed.press('save');
+  await ed.press('savenow');
+  const post = env.channel.sent.find((m) => m.startsWith('📝'));
+  assert.match(post, /\+ time zone: Europe\/Berlin/);
+  assert.match(post, /could not be attached \(Missing Permissions\)/);
 });
