@@ -358,6 +358,16 @@ test('Fireteam layers are not pickable', () => {
   assert.deepEqual(layersOfMap(idx, 'Chora'), []);
 });
 
+test('automation test layers are not pickable, also with a normal game mode', () => {
+  const idx = buildLayerIndex([[
+    { rawName: 'OskilRiver_Automation', mapName: 'Oskil River', gamemode: 'AAS', layerVersion: null, factions: [] }, // as in the default source
+    { rawName: 'Narva_Automation_WP', mapName: 'Narva', gamemode: 'AAS', factions: [] },
+    { rawName: 'OskilRiver_AAS_v1', mapName: 'Oskil River', gamemode: 'AAS', layerVersion: 'v1', factions: [] }
+  ]]);
+  assert.deepEqual(layersOfMap(idx, 'Oskil River'), [{ rawName: 'OskilRiver_AAS_v1', label: 'AAS v1' }]);
+  assert.deepEqual(layersOfMap(idx, 'Narva'), []);
+});
+
 test('buildLayerIndex: first source wins', () => {
   const idx = buildLayerIndex([
     [{ rawName: 'A_v1', factions: [{ factionId: 'X', availableOnTeams: [1] }] }],
@@ -1300,6 +1310,7 @@ test('parseRotation reports every problem and returns no config', () => {
     [rotationFile({ timezone: undefined }), /timezone/],
     [rotationFile({ scheduel: [] }), /unknown key "scheduel"/],
     [rotationFile({ schedule: [{ from: '24:00', rotation: 'day' }] }), /schedule\[0\]\.from/],
+    [rotationFile({ schedule: [{ from: ['16:00'], rotation: 'day' }] }), /schedule\[0\]\.from/], // a list is not a time
     [rotationFile({ schedule: [{ days: 'mon-foo', from: '10:00', rotation: 'day' }] }), /schedule\[0\]\.days/],
     [rotationFile({ schedule: [{ from: '10:00' }] }), /schedule\[0\]\.rotation/], // missing is not null
     [rotationFile({ schedule: [{ from: '10:00', rotation: 'constructor' }] }), /unknown rotation "constructor"/],
@@ -1537,6 +1548,15 @@ test('rotation: without a backup nothing is written', async (t) => {
 const EVE = '2026-12-22T17:00:00Z';
 const newGame = (env, layerClassname) => env.plugin.onNewGame({ layerClassname });
 const stepOf = (env) => env.row().rotation.step;
+// The game server's files cannot be read while when() holds. Returns the function that ends it.
+function outage(env, when = () => true) {
+  const { readFile } = env.plugin;
+  env.plugin.readFile = async (f) => {
+    if (when()) throw new Error('connection lost');
+    return readFile.call(env.plugin, f);
+  };
+  return () => (env.plugin.readFile = readFile);
+}
 
 test('rotation: a vote on the step moves on, after the last step it starts over', async (t) => {
   clock(t, EVE);
@@ -3000,6 +3020,22 @@ test('save: the line about the next vote says what then happens', async (t) => {
       }
     },
     {
+      name: 'the vote is running on the step because the list of an admin did not get there',
+      before: async (env) => {
+        const heal = outage(env, () => env.plugin.adminListActive());
+        await setVia(env, ['Harju_AAS_v1']);
+        await env.plugin.onRoundEnded();
+        heal();
+      },
+      to: withEvening({ steps: [STEPS[0], { layers: ['Narva_RAAS_v1'] }] }),
+      says: 'evening, step 2/2 – its list changes. Applies after this vote.',
+      list: ['Kokan_AAS_v1', 'Mestia_AAS_v1'],
+      then: async (env) => {
+        await newGame(env, 'Kokan_AAS_v1');
+        assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+      }
+    },
+    {
       name: 'the vote after a seed round is running',
       from: withEvening({ afterSeed: SEED }),
       env: { currentMap: SEEDING },
@@ -3760,4 +3796,61 @@ test('sync messages and status name the file that is the problem', async (t) => 
   assert.match(env.channel.sent.at(-1), /^✅ .*works again\.$/);
   assert.doesNotMatch(env.channel.sent.at(-1), /LayerVoting/);
   assert.doesNotMatch(await statusText(env), /still in ExcludedFactions|not on the server yet/);
+});
+
+test('rotation: the list of an admin is taken off after an outage, also if a pause begins', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  await setVia(env, ['Harju_AAS_v1']);
+  await env.plugin.onRoundEnded();
+  const heal = outage(env);
+  await newGame(env, 'Harju_AAS_v1'); // its vote is over, but the file cannot be written
+  await env.plugin.onRoundEnded();
+  heal();
+  assert.equal(env.file(), listFile('Harju_AAS_v1'));
+  setRotation(env, PAUSE());
+  await newGame(env, 'Narva_RAAS_v1');
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.row().list, null);
+});
+
+test('rotation: a step counts if the list of an admin never replaced it', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const heal = outage(env, () => env.plugin.adminListActive()); // lost right after /nextvote set was accepted
+  await setVia(env, ['Harju_AAS_v1']);
+  await env.plugin.onRoundEnded();
+  heal();
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.match(env.channel.sent.join('\n'), /did not reach the server, the vote ran with the rotation's list/);
+  assert.equal(stepOf(env), 1);
+  assert.equal(env.file(), listFile('Harju_RAAS_v1'));
+});
+
+test('rotation: a file too large for the database is rejected, also if it was edited by hand', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const big = withEvening({ steps: [{ layers: ['Narva_RAAS_v1'] }] });
+  setRotation(env, JSON.stringify(big) + ' '.repeat(32 * 1024));
+  await tick(env);
+  assert.match(env.channel.sent.at(-1), /^⚠️ Rotation file rejected:\n• the file has 33 KB, at most 32 KB are possible\nThe last valid version stays in force\.$/);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.equal(env.row().rotation.raw, JSON.stringify(rotationFile()));
+});
+
+test('rotation: a drawn layer that may no longer be drawn is drawn anew', async (t) => {
+  clock(t, EVE);
+  const oskil = (n) => ({ rawName: `OskilRiver_${n}`, mapName: 'Oskil River', gamemode: 'AAS', layerVersion: 'v1', factions: FACTIONS });
+  const layersJson = { Maps: [...ROT.Maps, oskil('Automation'), oskil('AAS_v1')] };
+  const rotation = withEvening({ steps: [{ maps: ['Oskil River', 'Kokan'], modes: ['AAS'] }] });
+  const first = await rotEnv(EVE, { rotation, layersJson });
+  await first.plugin.unmount();
+  const state = first.row();
+  state.rotation.draw = ['OskilRiver_Automation', 'Kokan_AAS_v1']; // drawn before the update of the plugin
+  const env = await rotEnv(EVE, { rotation, layersJson, state });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), listFile('OskilRiver_AAS_v1', 'Kokan_AAS_v1'));
 });

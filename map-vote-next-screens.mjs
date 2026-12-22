@@ -336,11 +336,6 @@ export function diffBlock(diff) {
   return { text: `\`\`\`diff\n${text}\n\`\`\``, files };
 }
 
-function checkDraft(d, ctx) {
-  const file = editorFile(d);
-  if (file.length <= MAX_FILE) return ctx.check(file);
-  return { config: null, errors: [tooLarge(file.length)] };
-}
 export const tooLarge = (bytes) => `the file has ${Math.ceil(bytes / 1024)} KB, at most ${MAX_FILE / 1024} KB are possible`;
 
 // An input window; it must be the first answer to a click. fields: [{ key, label, value, … }]
@@ -402,7 +397,7 @@ const SCREENS = {
   overview: {
     view(d, ctx) {
       const { schedule, rotations, timezone } = d.config;
-      const { errors } = checkDraft(d, ctx);
+      const { errors } = ctx.check(editorFile(d));
       const changed = isChanged(d);
       const lines = [];
       if (d.banner) lines.push(d.banner);
@@ -764,7 +759,7 @@ const SCREENS = {
 
   save: {
     view(d, ctx) {
-      const { config, errors } = checkDraft(d, ctx);
+      const { config, errors } = ctx.check(editorFile(d));
       const leave = d.upload ? [button(d, 'openedit', 'Open in the editor'), button(d, 'cancel', 'Cancel', { style: 4 })] : [button(d, 'back', 'Back')];
       const buttons = (disabled) => [
         row(
@@ -802,7 +797,7 @@ const SCREENS = {
   // someone else changed the file since the draft was opened: d.seen instead of d.disk
   conflict: {
     view(d, ctx) {
-      const { config } = checkDraft(d, ctx);
+      const { config } = ctx.check(editorFile(d));
       const now = ctx.check(d.seen);
       const diff = now.config && config ? diffRotation(now.config, config) : [];
       const { text, files } = diffBlock(diff);

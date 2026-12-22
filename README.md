@@ -99,8 +99,9 @@ source larger than 32 MB is rejected.
     only changes the draft; the server gets it with *Set*. To drop the whole list use `/nextvote reset`.
   - **Add, screen 1:** maps in three menus by size – Small (< 3 km), Medium (3–4.5 km), Large (≥ 4.5 km); a
     map's size is its largest layer – then the layer of that map (e.g. `RAAS v1`). Training, Fireteam, Jensen's
-    Range and Tutorial layers are not offered. With more than 25 maps of one size, *More maps* shows the next ones.
-    *Add layer* takes the layer as is with *Add*, without screen 2; *Add with exclusions* goes on with *Next*.
+    Range, Tutorial and Automation (developer test) layers are not offered. With more than 25 maps of one size,
+    *More maps* shows the next ones. *Add layer* takes the layer as is with *Add*, without screen 2;
+    *Add with exclusions* goes on with *Next*.
   - **Add with exclusions, screen 2:** per team a faction menu (*No exclusion*, *All factions*, or a
     faction) and a unit menu. A faction alone excludes it (`CAF`), a faction with a unit excludes only that unit
     (`CAF+Armored`), *All factions* with a unit excludes that unit for every faction of the team (`+Armored`).
@@ -205,7 +206,7 @@ In detail:
 - **Editing the file:** changes apply within about a minute, the channel gets a confirmation. The step number stays,
   unless the time or rotation of the running entry changed. If you add, move or remove steps during a vote, the rotation
   goes on behind the step that was voted on. A file with errors is rejected as a whole and all errors
-  are listed in the channel; the last valid version stays in force, also after a restart.
+  are listed in the channel; the last valid version stays in force, also after a restart. The file can have up to 32 KB.
 - **A layer source is unreachable when SquadJS starts** and the file cannot be checked without it: the list on the
   server stays for its vote, then the default list applies until the source is back. The channel is told.
 - At each new round the plugin checks that the rotation's list is still in `LayerVoting.cfg`. If you edited the file
@@ -246,7 +247,7 @@ All answers are visible only to you; the channel gets a message when something w
   - If the file has errors or is missing, the editor opens on the last valid version.
   - The editor writes the file in the format shown above. Your own line breaks and spaces are not kept.
 - `/rotation download` sends the file; if it was rejected, also the errors and the last valid version.
-- `/rotation upload` checks a file (up to 32 KB) and shows the same *Save* screen. It is written exactly as you sent it,
+- `/rotation upload` checks a file and shows the same *Save* screen. It is written exactly as you sent it,
   unless you press *Open in the editor*. A file with errors is refused.
 
 To rename or copy a rotation, download the file, change it and upload it.

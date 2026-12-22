@@ -110,9 +110,11 @@ export function buildLayerIndex(sources) {
         gamemode,
         label: gamemode ? `${gamemode} ${layer.layerVersion ?? ''}`.trim() : rawName,
         sizeKm: parseSizeKm(layer.mapSize),
-        // as squad-layer-voter: no training, Jensen's Range (incl. the JesensRange typo) or tutorial layers; no Fireteam
+        // as squad-layer-voter: no training, Jensen's Range (incl. the JesensRange typo) or tutorial layers; no Fireteam.
+        // Automation layers are the developers' tests, OskilRiver_Automation is listed as AAS.
         pickable:
           !/^training$/i.test(gamemode) &&
+          !/_automation/i.test(rawName) &&
           !/fire_?team/i.test(`${gamemode} ${rawName}`) &&
           !/^(jensen|tutorial)/i.test(mapName) &&
           !/je?n?sens?range/i.test(`${layer.mapId ?? ''} ${rawName}`)
@@ -745,6 +747,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
   checkRotation(disk) {
     if (disk === null) return { config: null, errors: ['the file is missing'], unsure: false };
     if (disk instanceof Error) return { config: null, errors: [`cannot read the file: ${disk.message}`], unsure: false };
+    const size = Buffer.byteLength(disk);
+    if (size > MAX_FILE) return { config: null, errors: [tooLarge(size)], unsure: false };
     const { config, errors } = parseRotation(disk.toString(), { index: this.layers, validateEntries });
     const unsure = !config && this.sourceIndexes.size < this.sources.length && errors.every((e) => MAYBE_MISSING.test(e));
     return { config, errors, unsure };
@@ -918,7 +922,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
       const r = (plugin.state.rotation ??= newRotationState());
       if (!open) plugin.planRotation();
       if (open || list) { // this vote, or the one on the admin's list, comes first
-        plugin.roundStarted((list ?? r.live)?.entries[0]?.split('|')[0] ?? 'unknown', Date.now()); // as if the first one wins
+        const voted = r.ended?.kind ? r.live : list ?? r.live; // kind: the vote is on r.live, a list set too late waits
+        plugin.roundStarted(voted?.entries[0]?.split('|')[0] ?? 'unknown', Date.now()); // as if the first one wins
         plugin.planRotation();
       }
       const target = plugin.target();
@@ -1532,10 +1537,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
       Object.assign(round, { map, seen: true });
     }
     const allLoaded = this.sourceIndexes.size === this.sources.length;
-    // drawn anew: the repeat block wins, and an update may have removed a layer
+    // drawn anew: the repeat block wins, and an update may have removed a layer or ruled it out
     const outdated = (draw) =>
       news.some(([round, noRepeat]) => hitsRepeat(draw, round, { index: this.layers, noRepeat })) ||
-      (allLoaded && draw.some((layer) => !this.layers.has(layer.toLowerCase())));
+      (allLoaded && draw.some((layer) => !this.layers.get(layer.toLowerCase())?.pickable));
     if (rotation.steps[r.step].maps && r.draw && outdated(r.draw)) r.draw = null;
     if (rotation.afterSeed?.maps && r.seedDraw && outdated(r.seedDraw)) r.seedDraw = null;
     // a list is kept until it was voted on or its definition in the file changed
@@ -1553,6 +1558,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Does the rotation want something on the server that is not there yet (or was not looked at in this round)?
   rotationDue() {
     const r = this.state.rotation;
+    if (this.state.list?.done) return true; // still has to be taken off the server
     if (!sameJson(r.liveExclude, r.exclude)) return true; // exclusions also apply to an admin's list
     if (this.adminListActive()) return false; // its vote comes first
     const target = this.target();
@@ -1578,9 +1584,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
   async rotationRoundEnded() {
     const r = this.options.rotationPath ? this.state.rotation : null;
     if (!r) return;
-    const admin = this.adminListActive();
-    // a list that is not the current one does not count: the current one was not up for vote
-    r.ended ??= { kind: !admin && sameJson(r.live, this.target()) ? r.live?.kind ?? null : null, at: Date.now() };
+    // a list that is not the current one does not count: the current one was not up for vote.
+    // An admin's list has changed r.live if it got to the server; if not, the vote is on the rotation's list.
+    r.ended ??= { kind: sameJson(r.live, this.target()) ? r.live?.kind ?? null : null, at: Date.now() };
     if (this.rotationDue()) {
       this.stopRetry(); // too late for this vote; the next round tries again
       this.failing = false;

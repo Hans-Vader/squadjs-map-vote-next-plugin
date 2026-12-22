@@ -160,7 +160,7 @@ export function parseRotation(text, { index, validateEntries }) {
     knownKeys(path, entry, ['days', 'from', 'rotation']);
     const days = parseDays(entry.days);
     if (!days) fail(`${path}.days`, 'must be days or ranges such as "mon-fri" or "sat,sun"');
-    const time = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(entry.from);
+    const time = typeof entry.from === 'string' && /^([01]\d|2[0-3]):([0-5]\d)$/.exec(entry.from);
     if (!time) fail(`${path}.from`, 'must be a time such as "16:00"');
     if (entry.rotation === undefined || (entry.rotation !== null && typeof entry.rotation !== 'string')) {
       fail(`${path}.rotation`, 'must be the name of a rotation or null');
