@@ -65,9 +65,14 @@ folder as a plugin and would crash on them. Then add the plugin to `config.json`
   "channelID": "123456789012345678",
   "adminRoleIDs": ["123456789012345678"],
   "layerVotingPath": "/SquadGame/ServerConfig/LayerVoting.cfg",
-  "layerSources": ["https://raw.githubusercontent.com/fantinodavide/SquadLayerList/main/layers.json"]
+  "layerSources": ["https://raw.githubusercontent.com/fantinodavide/SquadLayerList/main/layers.json"],
+  "rotationPath": "/home/squadjs/rotation.json"
 }
 ```
+
+`rotationPath` switches the [rotation](#rotation) on; leave it out if you only want `/nextvote`. The file does not have to
+exist yet, `/rotation edit` creates it, but its folder must exist and SquadJS must be allowed to write there. Restart
+SquadJS after changing the options.
 
 | Option | Required | Default | Meaning |
 |---|---|---|---|
@@ -77,7 +82,7 @@ folder as a plugin and would crash on them. Then add the plugin to `config.json`
 | `adminRoleIDs` | yes | – | Roles allowed to use `/nextvote` and `/rotation` |
 | `layerVotingPath` | yes | – | Path to `LayerVoting.cfg` as the transport sees it: local for `tail`, on the SFTP/FTP server otherwise. `LayerVotingLowPlayers.cfg` and `LayerVotingNight.cfg` are looked for in the same folder |
 | `layerSources` | no | SquadLayerList `main` | `layers.json` URLs; on duplicate `rawName` the first source wins (e.g. add `…/SquadLayerList/main/mods/supermod/layers.json`) |
-| `rotationPath` | no | – | Path of the [rotation](#rotation) file on the machine SquadJS runs on (inside the container, if there is one). Not on the game server, whatever `logReaderMode` says. Empty: no rotation |
+| `rotationPath` | no | – | Path of the [rotation](#rotation) file on the machine SquadJS runs on (inside the container, if there is one). Not on the game server, whatever `logReaderMode` says. Empty: no rotation and no `/rotation` commands |
 
 Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `factions[]` with `factionId` and
 `availableOnTeams`. The plugin skips entries without these fields; factions without a team count for no team.
