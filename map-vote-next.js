@@ -79,7 +79,7 @@ const listText = (entries) => entries.map((e) => `\`${e}\``).join(', ');
 const sameFile = (a, b) => (Buffer.isBuffer(a) && Buffer.isBuffer(b) ? a.equals(b) : a === b || (a instanceof Error && b instanceof Error && a.message === b.message));
 
 // state.rotation before anything ran; raw = text of the last valid file
-const newRotationState = () => ({ raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, draw: null, seedKey: null, seedDraw: null, live: null, posted: null, exclude: null, liveExclude: null, ended: null });
+const newRotationState = () => ({ raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, stepNth: 0, noRepeat: null, draw: null, seedKey: null, seedDraw: null, live: null, posted: null, exclude: null, liveExclude: null, ended: null });
 
 // sources: one array of layers.json `Maps` entries per source, in priority order.
 export function buildLayerIndex(sources) {
@@ -97,7 +97,7 @@ export function buildLayerIndex(sources) {
         }
         // `types` lists the alternative unit types; the default unit (mostly CombinedArms) is only in defaultUnit
         const types = (Array.isArray(faction.types) ? faction.types : []).filter((t) => typeof t === 'string');
-        if (String(faction.defaultUnit).includes('CombinedArms')) types.unshift('CombinedArms');
+        types.unshift(...['CombinedArms', 'AmphibiousAssault'].filter((unit) => String(faction.defaultUnit).includes(unit)));
         units[faction.factionId] = [...new Set([...(units[faction.factionId] ?? []), ...types])];
       }
       const mapName = typeof layer.mapName === 'string' && layer.mapName ? layer.mapName : rawName.split('_')[0];
@@ -321,6 +321,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.rotationNews = false; // a new version was accepted, the channel does not know yet
     this.rotationTimer = null;
     this.roundKnown = false; // the running round is in state.history
+    this.fixedLayer = null; // next layer if an admin has fixed it, looked up every minute
     this.excludedProblem = null; // with ExcludedFactions.cfg, as told to the channel
     this.recheck = true; // new start or round: see whether the rotation's list is still in the file
     this.layers = new Map();
@@ -336,7 +337,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.queue = Promise.resolve();
     this.lockedUntil = 0;
     this.retryTimer = null;
-    this.failing = false; // the sync, as told to the channel
+    this.failing = null; // the sync, as told to the channel: 'lists', 'exclusions' = only those, null = works
     this.saveFailing = false; // the database, as told to the channel
     this.lastSync = null;
     this.layersTriedAt = 0;
@@ -648,7 +649,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
         await this.sync({ force: true }); // no list: still put back a stray plugin file
         return null;
       } catch (err) {
-        return err.message;
+        return err.listsDone ? null : err.message;
       }
     });
     if (error) {
@@ -920,14 +921,16 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const trial = (rotation) => {
       const plugin = Object.assign(Object.create(this), { state: structuredClone(this.state), rotation });
       const r = (plugin.state.rotation ??= newRotationState());
+      const drawn = { step: r.draw, seed: r.seedDraw };
       if (!open) plugin.planRotation();
       if (open || list) { // this vote, or the one on the admin's list, comes first
         const voted = r.ended?.kind ? r.live : list ?? r.live; // kind: the vote is on r.live, a list set too late waits
-        plugin.roundStarted(voted?.entries[0]?.split('|')[0] ?? 'unknown', Date.now()); // as if the first one wins
+        const winner = r.ended?.fixed ?? voted?.entries[0]?.split('|')[0] ?? 'unknown'; // as if the first one wins
+        plugin.roundStarted(winner, Date.now());
         plugin.planRotation();
       }
       const target = plugin.target();
-      return { r, target, label: target && oneLine(plugin.rotationLabel(target.kind)) };
+      return { r, target, redrawn: target?.entries !== drawn[target?.kind], label: target && oneLine(plugin.rotationLabel(target.kind)) };
     };
     const [old, now] = [trial(this.rotation), trial(config)];
     const key = now.target?.kind === 'seed' ? 'seedKey' : 'stepKey';
@@ -937,7 +940,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       const starts = `${oneLine(now.r.name)} starts at step 1.`;
       line = now.target.kind === 'seed' ? `${now.label}. Then ${starts}` : starts;
     } else if (old.target?.kind !== now.target.kind) line = old.target ? `${now.label} instead of ${old.label}.` : `${now.label}.`;
-    else if (old.r[key] === now.r[key]) line = `${now.label} – no change.`;
+    else if (old.r[key] === now.r[key] && (old.redrawn || !now.redrawn)) line = `${now.label} – no change.`;
     else line = `${now.label} – ${'maps' in JSON.parse(now.r[key]) ? 'a new list is drawn' : 'its list changes'}.`;
 
     if (list && !list.roundEndedAt) line = `the list of ${oneLine(list.setterName)}, no change. Then: ${line}`;
@@ -1021,9 +1024,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Asks the server itself: SquadJS' nextLayerToBeVoted is also false for "Next map is not defined" (no next layer),
   // and its nextLayer stays null for layers it doesn't know (mods). After the round ended the next layer is the
   // vote's result, not an admin's. RCON errors mean no warning; capped at 2 s because status must answer Discord
-  // within 3 s.
+  // within 3 s. Returns the layer or null.
   async nextLayerFixed() {
-    if (this.locked()) return false;
+    if (this.locked()) return null;
     let timer;
     const response = await Promise.race([
       this.server.rcon.execute('ShowNextMap'),
@@ -1032,7 +1035,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       .catch(() => '')
       .finally(() => clearTimeout(timer));
     const layer = String(response ?? '').match(/^Next level is [^,]*, layer is ([^,]*)/)?.[1].trim();
-    return !!layer && layer !== 'To be voted';
+    return layer && layer !== 'To be voted' ? layer : null;
   }
 
   // ---- LayerVoting.cfg via the logReaderMode transport ----
@@ -1076,14 +1079,16 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   // An optional file the server does not have is left alone and never created; a deleted one also loses its backup,
-  // so a restore does not bring it back. An empty one never backed up is a placeholder and is left alone too.
+  // so a restore does not bring it back. An empty one is left alone too: the operator does without it. Only if a write
+  // of ours broke off, its backup has to come back.
   absent(f, current) {
     if (!f.optional) return false;
     if (current === null) {
       this.state[f.key] = null;
       return true;
     }
-    return !f.exclusions && !this.state[f.key] && Buffer.isBuffer(current) && !current.toString().trim();
+    if (this.state.torn?.[f.key] && this.state[f.key]) return false;
+    return !f.exclusions && Buffer.isBuffer(current) && !current.toString().trim();
   }
 
   // Path plus transport, so a "missing" report says where the plugin looked.
@@ -1219,6 +1224,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   // Brings every file to wanted(f), with one reload for all. Throws if anything fails; runSync() retries.
+  // ExcludedFactions.cfg must not hold back the lists: if only that fails, the error says listsDone.
   // force: also during a vote, and reload even if every file is right already.
   async sync({ force = false } = {}) {
     const list = this.state.list;
@@ -1233,11 +1239,20 @@ export default class MapVoteNext extends DiscordBasePlugin {
         throw err.message.includes(f.name) ? err : new Error(`${f.name}: ${err.message}`);
       });
     const exclude = rotation?.exclude ?? null;
-    let problem = null; // with ExcludedFactions.cfg; it must not block the lists
+    let problem = null; // with ExcludedFactions.cfg, only the operator can solve it
+    let held = null; // error with ExcludedFactions.cfg, tried again
+    const hold = (err) => (held = Object.assign(err, { listsDone: true }));
     const files = this.files();
     const reads = [];
     for (const f of files) {
-      const current = await named(f, this.readFile(f));
+      let current;
+      try {
+        current = await named(f, this.readFile(f));
+      } catch (err) {
+        if (!f.exclusions) throw err;
+        if (exclude || this.state[f.key]) hold(err); // else: we want nothing in there
+        continue;
+      }
       if (this.absent(f, current)) {
         if (f.exclusions && exclude) problem = `${f.name} not found at ${this.fileWhere(f)}, the exclusions do not apply`;
         continue;
@@ -1261,7 +1276,6 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
     const written = [];
     const unbacked = [];
-    let held = null; // file that has to wait for the database
     for (const { f, current } of reads) {
       const wanted = this.wanted(f);
       if (!wanted) {
@@ -1273,7 +1287,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
         continue;
       }
       if (!(await this.noteWrite(f)) && f.exclusions) { // the lists must go out even without a database
-        held = f.name;
+        hold(new Error(`the state cannot be saved, so ${f.name} stays as it is`));
         continue;
       }
       const previous = current && !this.looksTruncated(f, current) ? current : this.backupBuf(f);
@@ -1281,6 +1295,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
       try {
         await named(f, this.writeFile(f, wanted));
       } catch (err) {
+        if (f.exclusions && (await this.isIntact(f, previous))) {
+          hold(err);
+          continue;
+        }
         // Put every file of this pass back so the server never votes on a half-written list; no reload either way.
         for (const w of [...written, { f, previous }]) if (w.previous) await this.writeFile(w.f, w.previous).catch(() => {});
         throw err;
@@ -1303,7 +1321,15 @@ export default class MapVoteNext extends DiscordBasePlugin {
     else this.state.list = null;
     this.recheck = false;
     await this.saveSafe();
-    if (held) throw new Error(`the state cannot be saved, so ${held} stays as it is`);
+    if (held) throw held;
+  }
+
+  // After a failed write: does the file still hold what it held before, or again?
+  async isIntact(f, before) {
+    const current = await this.readFile(f).catch(() => null);
+    if (!current?.equals(before)) return this.writeFile(f, before).then(() => true, () => false);
+    delete this.state.torn?.[f.key];
+    return true;
   }
 
   stopRetry() {
@@ -1311,13 +1337,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.retryTimer = null;
   }
 
+  // Returns whether the lists are right; the exclusions may still be missing then, see retryTimer.
   async runSync() {
     this.stopRetry();
     try {
       await this.sync();
       this.lastSync = { ok: true, at: Date.now() };
       if (this.failing) {
-        this.failing = false;
+        this.failing = null;
         await this.notify('✅ Sync with the game server works again.');
       }
       return true;
@@ -1325,11 +1352,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.lastSync = { ok: false, at: Date.now(), error: err.message };
       this.verbose(1, `Sync failed: ${err.message}`);
       this.retryTimer = setTimeout(() => this.enqueue(() => this.runSync()), RETRY_EVERY);
-      if (!this.failing) {
-        this.failing = true;
-        await this.notify(`⚠️ Sync with the game server failed: ${err.message.replace(/\.$/, '')}. Retrying every 60 s.`);
+      const failing = err.listsDone ? 'exclusions' : 'lists';
+      if (this.failing !== failing) {
+        this.failing = failing;
+        const what = err.listsDone ? 'The exclusions could not be updated, the list for the vote is not affected' : 'Sync with the game server failed';
+        await this.notify(`⚠️ ${what}: ${err.message.replace(/\.$/, '')}. Retrying every 60 s.`);
       }
-      return false;
+      return Boolean(err.listsDone);
     }
   }
 
@@ -1405,6 +1434,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.ensureLayers().catch((err) => this.verbose(1, `Loading layers failed: ${err.message}`));
       const ready = await this.loadRotationFile();
       if (await this.catchUpRound()) {
+        this.fixedLayer = await this.nextLayerFixed();
         if (ready) this.planRotation();
         if (ready && this.rotationNews) {
           this.rotationNews = false;
@@ -1463,12 +1493,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return String(response ?? '').match(/^Current level is [^,]*, layer is ([^,]*)/)?.[1].trim() || null;
   }
 
-  // After a SquadJS restart, or when NEW_GAME was missed: finds out which round is running.
+  // After a SquadJS restart, or when NEW_GAME was missed (perhaps the round end too): finds out which round is running.
   // Returns false while the vote may still be running.
   async catchUpRound() {
     const { ended } = this.state.rotation;
-    if (this.roundKnown && !ended) return true;
     const start = this.server.matchStartTime?.getTime();
+    const last = this.state.history?.[0];
+    const known = this.roundKnown && !ended;
+    if (known && !(start > last?.at + ROUND_TOLERANCE)) return true;
     if (ended && !(start > ended.at)) {
       if (!this.roundKnown) this.armLock(ended.at); // SquadJS restarted during the vote
       this.roundKnown = true;
@@ -1476,6 +1508,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
     const layer = await this.currentLayerId();
     if (!layer) return !ended;
+    if (known && layer === last.layer) return true; // the start time alone proves nothing, it comes from the play time
+    this.recheck = true;
     this.roundStarted(layer, Number.isFinite(start) ? start : null);
     return true;
   }
@@ -1491,10 +1525,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const last = history[0];
     const same = last?.layer === layer && (at === null || Math.abs(last.at - at) <= ROUND_TOLERANCE);
     if (same && !ended) return; // the round we know already
-    history.unshift({ layer, map: this.layers.get(layer.toLowerCase())?.mapName ?? layer.split('_')[0], at: at ?? Date.now() });
-    history.length = Math.min(history.length, HISTORY_MAX);
+    if (!same) { // else its events came late, catchUpRound() was faster
+      history.unshift({ layer, map: this.layers.get(layer.toLowerCase())?.mapName ?? layer.split('_')[0], at: at ?? Date.now() });
+      history.length = Math.min(history.length, HISTORY_MAX);
+    }
 
-    if (ended?.kind && r.live?.entries.some((entry) => entry.split('|')[0].toLowerCase() === layer.toLowerCase())) {
+    const isRunning = (name) => name.toLowerCase() === layer.toLowerCase();
+    if (ended?.kind && !isRunning(ended.fixed ?? '') && r.live?.entries.some((entry) => isRunning(entry.split('|')[0]))) {
       if (ended.kind === 'seed') r.seedDraw = null; // not a step: the waiting one comes next
       else Object.assign(r, { step: this.stepAfterVote(), draw: null });
       r.posted = null;
@@ -1502,12 +1539,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   // The step behind the one that was voted on, also if the file was changed during the vote.
+  // stepNth: a rotation can have the same step several times, then the n-th of them stays the n-th.
+  // ponytail: wrong if one of them is added or removed before it in the same edit; keep the old steps to compare if that matters
   stepAfterVote() {
-    const { name, step, steps, stepKey } = this.state.rotation;
-    const now = this.rotation?.rotations.get(name)?.steps.map((s) => JSON.stringify(s));
-    if (!now || now[step] === stepKey) return step + 1;
-    const moved = now.indexOf(stepKey);
-    if (moved >= 0) return moved + 1;
+    const { name, step, steps, stepKey, stepNth = 0 } = this.state.rotation;
+    const now = this.rotation?.rotations.get(name)?.steps;
+    if (!now) return step + 1;
+    const found = [...now.keys()].filter((i) => JSON.stringify(now[i]) === stepKey);
+    if (found.length) return found[Math.min(stepNth, found.length - 1)] + 1;
     return now.length < steps ? step : step + 1; // removed: the next one took its place; else it was changed
   }
 
@@ -1528,12 +1567,15 @@ export default class MapVoteNext extends DiscordBasePlugin {
     r.steps = rotation.steps.length;
     if (r.step >= r.steps) r.step = 0; // after the last step, or the file got shorter
     // Rounds the lists were drawn without: new ones, and those played while the source with their map name was down.
+    // All of them if noRepeat was changed.
+    const newRules = !sameJson(r.noRepeat, rotation.noRepeat);
+    r.noRepeat = rotation.noRepeat;
     const history = (this.state.history ??= []);
     const news = [];
     for (const [i, round] of history.entries()) {
       const map = this.layers.get(round.layer.toLowerCase())?.mapName ?? round.map;
       const { noRepeat } = rotation;
-      if (!round.seen || map !== round.map) news.push([round, { map: noRepeat.map - i, layer: noRepeat.layer - i }]);
+      if (newRules || !round.seen || map !== round.map) news.push([round, { map: noRepeat.map - i, layer: noRepeat.layer - i }]);
       Object.assign(round, { map, seen: true });
     }
     const allLoaded = this.sourceIndexes.size === this.sources.length;
@@ -1551,6 +1593,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       r[draw] = drawStep(step, { index: this.layers, history, noRepeat: rotation.noRepeat });
     };
     renew(rotation.steps[r.step], 'stepKey', 'draw');
+    r.stepNth = rotation.steps.slice(0, r.step).filter((step) => JSON.stringify(step) === r.stepKey).length;
     if (!rotation.afterSeed) r.seedDraw = null;
     else if (this.inSeedRound()) renew(rotation.afterSeed, 'seedKey', 'seedDraw');
   }
@@ -1586,10 +1629,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (!r) return;
     // a list that is not the current one does not count: the current one was not up for vote.
     // An admin's list has changed r.live if it got to the server; if not, the vote is on the rotation's list.
-    r.ended ??= { kind: sameJson(r.live, this.target()) ? r.live?.kind ?? null : null, at: Date.now() };
+    r.ended ??= { kind: sameJson(r.live, this.target()) ? r.live?.kind ?? null : null, fixed: this.fixedLayer, at: Date.now() };
     if (this.rotationDue()) {
       this.stopRetry(); // too late for this vote; the next round tries again
-      this.failing = false;
+      if (this.failing === 'lists') this.failing = null;
     }
     await this.saveSafe();
   }
@@ -1615,7 +1658,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
       this.retryTimer = setTimeout(() => this.enqueue(() => this.dropRotation()), RETRY_EVERY);
       return;
     }
-    if (!(await this.runSync())) return; // retried; the next start gets here again
+    await this.runSync();
+    if (this.retryTimer) return; // something is missing and tried again; the next start gets here again
     this.state.rotation = null;
     await this.saveSafe();
   }
@@ -1663,7 +1707,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
         list.roundEndedAt = Date.now();
         if (!list.applied) {
           this.stopRetry(); // missed: the NEW_GAME message replaces the retry
-          this.failing = false;
+          this.failing = null;
         }
         await this.saveSafe();
       } catch (err) {

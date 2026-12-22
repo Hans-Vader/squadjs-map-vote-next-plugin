@@ -39,8 +39,7 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
 - **`LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg`:** Squad votes from these instead of `LayerVoting.cfg` while
   few players are on or at night. The plugin looks for them in the folder of `layerVotingPath`; each one it finds gets
   the list too and is backed up and restored like `LayerVoting.cfg`. A missing one is skipped and never created; if
-  you delete one, its backup is dropped too. An empty one that was never backed up counts as a placeholder and is
-  left alone.
+  you delete one, its backup is dropped too. An empty one counts as switched off and is left alone.
 - **Discord bot** invited with the `applications.commands` scope (in addition to `bot`). Without this scope
   `/nextvote` does not show up.
 - **SquadJS** (current `master`, Node ≥ 20, discord.js ≥ 14.17) with a `sequelize` connector (e.g. `sqlite`) and the
@@ -82,7 +81,7 @@ folder as a plugin and would crash on them. Then add the plugin to `config.json`
 
 Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `factions[]` with `factionId` and
 `availableOnTeams`. The plugin skips entries without these fields; factions without a team count for no team.
-Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms unit.
+Units come from `types` plus `CombinedArms` or `AmphibiousAssault` when `defaultUnit` is such a unit.
 
 Sources are loaded once at startup and kept in memory. A source that failed is retried at most every 60 s: on the next
 `/nextvote set` or `/rotation` command, and with a [rotation](#rotation) also on its own about every minute. This
@@ -193,7 +192,9 @@ In detail:
   replaced within a minute; during a vote, right after it.
 - **A step is done when players voted on its list** and the next round runs on one of its layers. Otherwise it stays:
   after a layer fixed by an admin, an admin's list, a vote from the low players or night file, a game server restart, or
-  if SquadJS was offline at round end, or if the step's list did not reach the server in time.
+  if SquadJS was offline at round end, or if the step's list did not reach the server in time. Two cases look like a vote
+  on the step if the layer is also on its list: an admin fixed it in the last minute of the round, or it won a vote from
+  the low players or night file.
 - **After a seed round** the vote is on `afterSeed`; the next one is on the step that was waiting. Without `afterSeed`
   the step is offered right away.
 - `/nextvote set` replaces the list for one vote, then the rotation goes on. Its `exclude` also applies to that vote.
@@ -201,11 +202,13 @@ In detail:
   `// MapVoteNext` lines below your own entries. Yours stay in force, and you can change them at any time: everything
   outside the block is kept, and the plugin takes it over at the next round. When the rotation ends, the block is
   removed. If the server has no such file, it is not created, and the channel is told that the exclusions do not apply.
+  If the file cannot be read or written, the lists still go to the server; the channel is told and the plugin retries.
 - Squad checks `ExcludedFactions.cfg` for every kind of layer change: `AdminSetNextLayer` and AfterSeedLayer cannot use
   an excluded faction either.
 - **Editing the file:** changes apply within about a minute, the channel gets a confirmation. The step number stays,
   unless the time or rotation of the running entry changed. If you add, move or remove steps during a vote, the rotation
-  goes on behind the step that was voted on. A file with errors is rejected as a whole and all errors
+  goes on behind the step that was voted on. If you change `noRepeat` and the current list has a layer that is now
+  blocked, a new one is drawn. A file with errors is rejected as a whole and all errors
   are listed in the channel; the last valid version stays in force, also after a restart. The file can have up to 32 KB.
 - **A layer source is unreachable when SquadJS starts** and the file cannot be checked without it: the list on the
   server stays for its vote, then the default list applies until the source is back. The channel is told.
@@ -262,8 +265,8 @@ and where it says that the default list comes back, a running rotation puts its 
   `LayerVoting.cfg` back byte for byte.
 - **Backup:** Every `LayerVoting.cfg` the plugin reads that it did not write becomes the new backup, i.e. on first
   start and right before every `set`. Files written by the plugin start with the line
-  `// MapVoteNext: written by SquadJS plugin, restored after the next vote`. An empty file or a truncated copy
-  (aborted write) never becomes the backup; it gets rewritten. A file that is the start of the backup counts as
+  `// MapVoteNext: written by SquadJS plugin, restored after the next vote`. An empty `LayerVoting.cfg` or a truncated
+  copy (aborted write) never becomes the backup; it gets rewritten. A file that is the start of the backup counts as
   truncated only after a failed write; otherwise you deleted lines at the end and that becomes the backup.
 - **Every write is verified:** The plugin reads the file back and compares it. With SFTP an upload can end
   "successfully" even though the server rejected it halfway (quota, full disk). If the file differs, the plugin

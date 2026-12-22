@@ -368,6 +368,18 @@ test('automation test layers are not pickable, also with a normal game mode', ()
   assert.deepEqual(layersOfMap(idx, 'Narva'), []);
 });
 
+test('buildLayerIndex: default units the source lists nowhere else are known', () => {
+  const faction = (factionId, defaultUnit, types = []) => ({ factionId, defaultUnit, types, availableOnTeams: [1, 2] });
+  const idx = buildLayerIndex([[{
+    rawName: 'BlackCoast_Invasion_v1',
+    mapName: 'Black Coast',
+    gamemode: 'Invasion',
+    factions: [faction('USMC', 'USMC_LO_AmphibiousAssault'), faction('RGF', 'RGF_LO_CombinedArms', ['Armored']), faction('CAF', 'CAF_S_Seed')]
+  }]]);
+  assert.deepEqual(idx.get('blackcoast_invasion_v1').units, { USMC: ['AmphibiousAssault'], RGF: ['CombinedArms', 'Armored'], CAF: [] });
+  assert.deepEqual(validateEntries(['BlackCoast_Invasion_v1|USMC+AmphibiousAssault|+AmphibiousAssault'], idx).errors, []);
+});
+
 test('buildLayerIndex: first source wins', () => {
   const idx = buildLayerIndex([
     [{ rawName: 'A_v1', factions: [{ factionId: 'X', availableOnTeams: [1] }] }],
@@ -1185,6 +1197,35 @@ test('a deleted night file loses its backup and is not created again', async (t)
   assert.equal(env.row().nightBackup, null);
 });
 
+test('a low players file the operator emptied stays empty', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { filePath: folderWith({ 'LayerVotingLowPlayers.cfg': LOW }) }); // backed up at the start
+  t.after(() => env.plugin.unmount());
+  const file = path.join(path.dirname(env.filePath), 'LayerVotingLowPlayers.cfg');
+  fs.writeFileSync(file, '\r\n');
+  await newGame(env, 'Narva_RAAS_v1');
+  assert.equal(fs.readFileSync(file, 'utf8'), '\r\n');
+  await setVia(env, ['Harju_AAS_v1']); // Squad votes from LayerVoting.cfg then
+  assert.equal(env.file(), listFile('Harju_AAS_v1'));
+  await afterVote(env, 'Harju_AAS_v1');
+  assert.equal(fs.readFileSync(file, 'utf8'), '\r\n');
+  fs.writeFileSync(file, NIGHT); // used again
+  await setVia(env, ['Harju_AAS_v1']);
+  await afterVote(env, 'Harju_AAS_v1');
+  assert.equal(fs.readFileSync(file, 'utf8'), NIGHT);
+});
+
+test('a low players file that is empty because a write broke off is restored', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { filePath: folderWith({ 'LayerVotingLowPlayers.cfg': LOW }) });
+  t.after(() => env.plugin.unmount());
+  const file = path.join(path.dirname(env.filePath), 'LayerVotingLowPlayers.cfg');
+  env.plugin.state.torn = { lowBackup: true };
+  fs.writeFileSync(file, '');
+  await newGame(env, 'Narva_RAAS_v1');
+  assert.equal(fs.readFileSync(file, 'utf8'), LOW);
+});
+
 test('an empty night file without backup is left alone and does not block set', async (t) => {
   const filePath = folderWith({ 'LayerVotingNight.cfg': '' });
   const env = await makeEnv({ filePath });
@@ -1667,6 +1708,77 @@ test('rotation: a missed NEW_GAME is caught up', async (t) => {
   assert.equal(stepOf(env), 1);
 });
 
+test('rotation: a caught up round also checks that the list is still in the file', async (t) => {
+  const go = clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  fs.writeFileSync(env.filePath, 'Gorodok_RAAS_v1\r\n'); // by the operator
+  env.rcon.currentMap = 'Current level is Skorpo, layer is Skorpo_RAAS_v1'; // not on the list: the step stays
+  go('2026-12-22T17:11:00Z');
+  env.server.matchStartTime = new Date('2026-12-22T17:03:00Z');
+  await tick(env);
+  assert.equal(stepOf(env), 0);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.equal(backupText(env), 'Gorodok_RAAS_v1\r\n');
+});
+
+test('rotation: a round is noticed although round end and round start were missed', async (t) => {
+  const go = clock(t, EVE);
+  const env = await rotEnv(EVE, { rotation: withEvening({ afterSeed: { layers: ['Skorpo_RAAS_v1'] } }) });
+  t.after(() => env.plugin.unmount());
+  const rounds = () => env.row().history.map((round) => round.layer);
+  assert.deepEqual(rounds(), ['Narva_RAAS_v1']);
+  go('2026-12-22T18:00:00Z');
+  env.server.matchStartTime = new Date('2026-12-22T17:50:00Z'); // jitter or a clock that stood still, same round
+  await tick(env);
+  assert.deepEqual(rounds(), ['Narva_RAAS_v1']);
+  env.rcon.currentMap = SEEDING;
+  await tick(env);
+  await tick(env);
+  assert.deepEqual(rounds(), ['Harju_Seed_v1', 'Narva_RAAS_v1']);
+  assert.equal(stepOf(env), 0); // nobody knows whether there was a vote
+  assert.equal(env.file(), listFile('Skorpo_RAAS_v1'));
+});
+
+test('rotation: events that arrive late do not count a round twice', async (t) => {
+  const go = clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  go('2026-12-22T18:00:00Z');
+  env.server.matchStartTime = new Date('2026-12-22T17:59:00Z');
+  env.rcon.currentMap = 'Current level is Kokan, layer is Kokan_AAS_v1';
+  await tick(env);
+  await afterVote(env, 'Kokan_AAS_v1'); // the log reader goes on
+  assert.deepEqual(env.row().history.map((round) => round.layer), ['Kokan_AAS_v1', 'Narva_RAAS_v1']);
+  assert.equal(stepOf(env), 1);
+});
+
+test('rotation: a layer fixed by an admin is no vote, also if it is on the list', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const free = env.rcon.nextMap;
+  env.rcon.nextMap = 'Next level is Kokan, layer is Kokan_AAS_v1, factions CAF RGF';
+  await tick(env);
+  await env.plugin.onRoundEnded();
+  env.rcon.nextMap = free;
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.equal(stepOf(env), 0);
+  await afterVote(env, 'Kokan_AAS_v1'); // the next one is a vote again
+  assert.equal(stepOf(env), 1);
+});
+
+test('rotation: another layer than the fixed one comes from a vote', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  env.rcon.nextMap = 'Next level is Kokan, layer is Kokan_AAS_v1, factions CAF RGF';
+  await tick(env);
+  await afterVote(env, 'Mestia_AAS_v1');
+  assert.equal(stepOf(env), 1);
+});
+
 test('rotation: a vote across a schedule change counts for the old rotation, the new one starts at step 1', async (t) => {
   const go = clock(t, '2026-12-22T15:58:00Z');
   const env = await rotEnv('2026-12-22T15:58:00Z');
@@ -2029,10 +2141,12 @@ test('exclude: with the database down the list still changes', async (t) => {
   assert.equal(env.file(), listFile('Harju_RAAS_v1'));
   assert.equal(sibling(env, 'ExcludedFactions.cfg'), exclLive('CAF')); // not safe to write without the database
   const reloads = env.rcon.calls.length;
-  assert.equal(await retrySync(env), false);
+  await retrySync(env);
+  assert.equal(env.plugin.lastSync.ok, false);
   assert.equal(env.rcon.calls.length, reloads);
   env.db.failNext = 0;
-  assert.equal(await retrySync(env), true);
+  await retrySync(env);
+  assert.equal(env.plugin.lastSync.ok, true);
   assert.equal(sibling(env, 'ExcludedFactions.cfg'), exclLive('RGF'));
 });
 
@@ -2939,6 +3053,7 @@ const afterVote = async (env, layer) => {
 test('save: the line about the next vote says what then happens', async (t) => {
   clock(t, EVE);
   const SEED = { layers: ['Skorpo_RAAS_v1'] };
+  const DRAWN = { maps: ['Narva', 'Kokan', 'Harju'], modes: ['RAAS'] }; // Narva is running
   const cases = [
     {
       name: 'another rotation changes',
@@ -2948,6 +3063,28 @@ test('save: the line about the next vote says what then happens', async (t) => {
     },
     { name: 'fixed list', to: withEvening({ steps: [{ layers: ['Narva_RAAS_v1'] }, STEPS[1]] }), says: 'evening, step 1/2 – its list changes.', list: ['Narva_RAAS_v1'] },
     { name: 'maps', to: withEvening({ steps: [{ maps: ['Skorpo'], modes: ['RAAS'] }] }), says: 'evening, step 1/1 – a new list is drawn.', list: ['Skorpo_RAAS_v1'] },
+    {
+      name: 'no repeat, the running map is on the list',
+      from: withEvening({ steps: [DRAWN] }),
+      to: withEvening({ steps: [DRAWN], noRepeat: { map: 1 } }),
+      says: 'evening, step 1/1 – a new list is drawn.',
+      list: ['Kokan_RAAS_v1', 'Harju_RAAS_v1']
+    },
+    {
+      name: 'no repeat, but nothing on the list is blocked',
+      from: withEvening({ steps: [{ maps: ['Skorpo', 'Kokan'], modes: ['RAAS'] }] }),
+      to: withEvening({ steps: [{ maps: ['Skorpo', 'Kokan'], modes: ['RAAS'] }], noRepeat: { map: 1 } }),
+      says: 'evening, step 1/1 – no change.',
+      list: ['Skorpo_RAAS_v1', 'Kokan_RAAS_v1']
+    },
+    {
+      name: 'no repeat after seed',
+      from: withEvening({ afterSeed: { maps: ['Harju', 'Kokan', 'Mestia'], modes: ['RAAS'] } }),
+      env: { currentMap: SEEDING },
+      to: withEvening({ afterSeed: { maps: ['Harju', 'Kokan', 'Mestia'], modes: ['RAAS'] }, noRepeat: { map: 1 } }),
+      says: 'evening, after seed – a new list is drawn.',
+      list: ['Kokan_RAAS_v1', 'Mestia_RAAS_v1']
+    },
     {
       name: 'the running schedule entry',
       before: (env) => afterVote(env, 'Mestia_AAS_v1'), // on step 2 now
@@ -3032,6 +3169,21 @@ test('save: the line about the next vote says what then happens', async (t) => {
       list: ['Kokan_AAS_v1', 'Mestia_AAS_v1'],
       then: async (env) => {
         await newGame(env, 'Kokan_AAS_v1');
+        assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+      }
+    },
+    {
+      name: 'an admin has fixed a layer that is also on the list, the round is over',
+      before: async (env) => {
+        env.rcon.nextMap = 'Next level is Mestia, layer is Mestia_AAS_v1, factions CAF RGF';
+        await tick(env);
+        await env.plugin.onRoundEnded();
+      },
+      to: withEvening({ steps: [{ layers: ['Narva_RAAS_v1'] }, STEPS[1]] }),
+      says: 'evening, step 1/2 – its list changes. Applies after this vote.',
+      list: ['Kokan_AAS_v1', 'Mestia_AAS_v1'],
+      then: async (env) => {
+        await newGame(env, 'Mestia_AAS_v1');
         assert.equal(env.file(), listFile('Narva_RAAS_v1'));
       }
     },
@@ -3601,7 +3753,12 @@ const statusText = async (env) => {
 test('rotation: steps changed during the vote: it goes on behind the step that was voted on', async (t) => {
   const [first, second] = STEPS; // Kokan or Mestia, Harju
   const added = { layers: ['Skorpo_RAAS_v1'] };
+  const twice = [first, second, first, { layers: ['Narva_RAAS_v1'] }]; // the vote is on the third
   const cases = [
+    ['same step twice, added at the front', 3, [added, ...twice], twice[3], twice],
+    ['same step twice, the first one is gone', 3, twice.slice(1), twice[3], twice],
+    ['same step twice, one more in between', 3, [first, second, added, first, twice[3]], twice[3], twice],
+    ['same step twice, nothing changed', 3, twice, twice[3], twice],
     ['added at the end', 2, [first, second, added], added],
     ['added at the front', 2, [added, first, second], added],
     ['added at the front, vote on the first', 1, [added, first, second], second],
@@ -3612,14 +3769,14 @@ test('rotation: steps changed during the vote: it goes on behind the step that w
     ['nothing changed', 2, [first, second], first]
   ];
   for (const missed of [false, true]) {
-    for (const [name, voted, steps, next] of cases) {
+    for (const [name, voted, steps, next, before = STEPS] of cases) {
       const go = clock(t, EVE);
-      const env = await rotEnv(EVE);
+      const env = await rotEnv(EVE, { rotation: withEvening({ steps: before }) });
       t.after(() => env.plugin.unmount());
-      if (voted === 2) await afterVote(env, 'Kokan_AAS_v1');
+      for (const step of before.slice(0, voted - 1)) await afterVote(env, step.layers[0]);
       await env.plugin.onRoundEnded();
       setRotation(env, withEvening({ steps }));
-      const layer = STEPS[voted - 1].layers[0];
+      const layer = before[voted - 1].layers[0];
       if (missed) { // NEW_GAME never arrives, the minute check finds the new round
         go('2026-12-22T17:12:00Z');
         env.server.matchStartTime = new Date('2026-12-22T17:02:00Z');
@@ -3765,6 +3922,77 @@ test('rotation: rotationPath cleared, database late, round ends meanwhile: the f
   assert.equal(env.row().rotation, null);
 });
 
+test('exclude: a file that cannot be read or written does not hold back the lists', async (t) => {
+  for (const op of ['readFile', 'writeFile']) {
+    clock(t, EVE);
+    const original = fs.promises[op];
+    t.after(() => (fs.promises[op] = original));
+    fs.promises[op] = async (file, ...rest) => {
+      if (path.basename(String(file)) === 'ExcludedFactions.cfg') throw new Error('permission denied');
+      return original(file, ...rest);
+    };
+    const env = await exclEnv();
+    t.after(() => env.plugin.unmount());
+    const told = () => env.channel.sent.filter((m) => m.startsWith('⚠️'));
+    assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'), op);
+    assert.match(env.channel.sent.at(-1), /Next vote \(evening, step 1\/2\)/);
+    assert.deepEqual(told(), ['⚠️ The exclusions could not be updated, the list for the vote is not affected: ExcludedFactions.cfg: permission denied. Retrying every 60 s.']);
+    assert.match(await statusText(env), /\*\*Excluded:\*\* CAF \(not on the server yet\)/);
+    await setVia(env, ['Harju_AAS_v1']);
+    assert.equal(env.file(), listFile('Harju_AAS_v1'));
+    assert.match(env.channel.sent.at(-1), /✅ Active on the server\./);
+    await afterVote(env, 'Harju_AAS_v1');
+    assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+    assert.match(env.channel.sent.join('\n'), /Vote done\. The rotation goes on \(evening, step 1\/2\)\. The next list can be set\./);
+    assert.equal(told().length, 1); // not every round
+    fs.promises[op] = original;
+    await retrySync(env);
+    assert.equal(sibling(env, 'ExcludedFactions.cfg'), exclLive('CAF'));
+    assert.match(env.channel.sent.at(-1), /^✅ .*works again\.$/);
+  }
+});
+
+test('exclude: lists are not loaded together with an exclusions file that was cut off', async (t) => {
+  clock(t, EVE);
+  const { writeFile } = fs.promises;
+  t.after(() => (fs.promises.writeFile = writeFile));
+  let full = true;
+  fs.promises.writeFile = async (file, buf, ...rest) => {
+    if (!full || path.basename(String(file)) !== 'ExcludedFactions.cfg') return writeFile(file, buf, ...rest);
+    await writeFile(file, buf.subarray(0, 5));
+    throw new Error('disk full');
+  };
+  const env = await exclEnv();
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(env.rcon.calls.length, 0);
+  assert.match(env.channel.sent.at(-1), /Sync with the game server failed: ExcludedFactions\.cfg: disk full/);
+  full = false;
+  await retrySync(env);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), exclLive('CAF'));
+});
+
+test('exclude: rotationPath cleared while the exclusions file is locked: tried again until it is back', async (t) => {
+  clock(t, EVE);
+  const first = await exclEnv();
+  const state = first.row();
+  await first.plugin.unmount();
+  const { writeFile } = fs.promises;
+  t.after(() => (fs.promises.writeFile = writeFile));
+  fs.promises.writeFile = async (file, ...rest) => {
+    if (path.basename(String(file)) === 'ExcludedFactions.cfg') throw new Error('permission denied');
+    return writeFile(file, ...rest);
+  };
+  const env = await makeEnv({ filePath: first.filePath, file: first.file(), state, layersJson: ROT });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  assert.notEqual(env.row().rotation, null); // the next start tries it too
+  fs.promises.writeFile = writeFile;
+  await retrySync(env);
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), EXCLUDED);
+});
+
 test('sync messages and status name the file that is the problem', async (t) => {
   clock(t, EVE);
   const env = await exclEnv();
@@ -3778,13 +4006,20 @@ test('sync messages and status name the file that is the problem', async (t) => 
   };
   setRotation(env, PAUSE());
   await tick(env);
-  assert.match(env.channel.sent.at(-1), /^⚠️ .*failed: ExcludedFactions\.cfg: permission denied\. Retrying every 60 s\.$/);
+  assert.match(env.channel.sent.at(-1), /^⚠️ .*: ExcludedFactions\.cfg: permission denied\. Retrying every 60 s\.$/);
   assert.doesNotMatch(env.channel.sent.at(-1), /LayerVoting/);
+  assert.equal(env.file(), ORIGINAL);
   assert.match(await statusText(env), /⚠️ The rotation's exclusions are still in ExcludedFactions\.cfg/);
   assert.match(await statusText(env), /Last sync:\*\* failed \(ExcludedFactions\.cfg: permission denied\)/);
 
-  locked = env.filePath;
+  locked = null;
   await retrySync(env);
+  setRotation(env, withExclude(['CAF']));
+  await tick(env);
+  locked = env.filePath;
+  setRotation(env, PAUSE());
+  await tick(env);
+  assert.match(env.channel.sent.at(-1), /^⚠️ Sync with the game server failed: LayerVoting\.cfg: permission denied\. Retrying every 60 s\.$/);
   assert.match(await statusText(env), /Rotation:\*\* none right now, the default list applies \(not on the server yet\)/);
   assert.match(await statusText(env), /failed \(LayerVoting\.cfg: permission denied\)/);
 
@@ -3853,4 +4088,21 @@ test('rotation: a drawn layer that may no longer be drawn is drawn anew', async 
   const env = await rotEnv(EVE, { rotation, layersJson, state });
   t.after(() => env.plugin.unmount());
   assert.equal(env.file(), listFile('OskilRiver_AAS_v1', 'Kokan_AAS_v1'));
+});
+
+test('rotation: the plugin is updated during a vote, the state has none of the newer fields', async (t) => {
+  const go = clock(t, EVE);
+  const first = await rotEnv(EVE);
+  await first.plugin.onRoundEnded();
+  await first.plugin.unmount();
+  const state = first.row();
+  delete state.rotation.stepNth;
+  delete state.rotation.noRepeat;
+  delete state.rotation.ended.fixed;
+  go('2026-12-22T17:12:00Z');
+  const env = await rotEnv(EVE, { filePath: first.filePath, file: first.file(), state, matchStart: Date.parse('2026-12-22T17:03:00Z'), currentMap: 'Current level is Kokan, layer is Kokan_AAS_v1' });
+  t.after(() => env.plugin.unmount());
+  await tick(env);
+  assert.equal(stepOf(env), 1);
+  assert.equal(env.file(), listFile('Harju_RAAS_v1'));
 });
