@@ -315,7 +315,8 @@ test('plugin contract', () => {
     'database',
     'discordClient',
     'layerSources',
-    'layerVotingPath'
+    'layerVotingPath',
+    'rotationPath'
   ]);
 });
 
@@ -324,10 +325,12 @@ test('plugin contract', () => {
 const T0 = Date.now() - 20 * 60e3;
 const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
 
-async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, fetch: fetchFn, extra = {}, mode = 'tail', serverId = 1, sftp = {} } = {}) {
+async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, fetch: fetchFn, extra = {}, mode = 'tail', serverId = 1, sftp = {}, rotation, matchStart = T0, currentMap = 'Current level is Narva, layer is Narva_RAAS_v1' } = {}) {
   filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
   const store = { sftp: sftpStub.files, ftp: ftpStub.files }[mode]; // remote file systems; tail = local disk
   if (file !== null) (store ? store.set(filePath, Buffer.from(file)) : fs.writeFileSync(filePath, file)); // file: null → no file
+  const rotationPath = rotation && path.join(fs.mkdtempSync(path.join(TMP, 'rot-')), 'rotation.json');
+  if (rotation) fs.writeFileSync(rotationPath, typeof rotation === 'string' ? rotation : JSON.stringify(rotation));
   globalThis.fetch = fetchFn ?? (async () => {
     if (fetchFails) throw new Error('offline');
     return new Response(JSON.stringify(layersJson));
@@ -336,15 +339,17 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
     calls: [],
     failNext: rconFails,
     nextMap: 'Next level is , layer is To be voted',
+    currentMap,
     async execute(c) {
       if (c === 'ShowNextMap') return this.nextMap; // read-only, kept out of calls
+      if (c === 'ShowCurrentMap') return this.currentMap;
       this.calls.push(c);
       if (this.failNext-- > 0) throw new Error('rcon down');
     }
   };
   const server = Object.assign(new EventEmitter(), {
     options: { id: serverId, logReaderMode: mode, sftp: { host: 'h', username: 'u', password: 'p', ...sftp }, ftp: { host: 'h', user: 'u', password: 'p' } },
-    matchStartTime: new Date(T0),
+    matchStartTime: new Date(matchStart),
     rcon,
     infoFails: false,
     // like SquadJS: errors are swallowed, only a good answer emits the event
@@ -378,13 +383,13 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   });
   const plugin = new MapVoteNext(
     server,
-    { discordClient: 'discord', database: 'sqlite', channelID: 'chan', adminRoleIDs: ['admin'], layerVotingPath: filePath, ...extra },
+    { discordClient: 'discord', database: 'sqlite', channelID: 'chan', adminRoleIDs: ['admin'], layerVotingPath: filePath, ...(rotation && { rotationPath }), ...extra },
     { discord: client, sqlite: db }
   );
   await plugin.prepareToMount();
   await plugin.mount();
   const file_ = () => (store ? store.get(filePath).toString() : fs.readFileSync(filePath, 'utf8'));
-  return { plugin, server, client, channel, rcon, db, rows, filePath, file: file_, row: () => JSON.parse(rows.get(1)) };
+  return { plugin, server, client, channel, rcon, db, rows, filePath, rotationPath, file: file_, row: () => JSON.parse(rows.get(1)) };
 }
 const backupOf = (text) => ({ b64: Buffer.from(text).toString('base64'), at: Date.now() });
 const listOf = (over = {}) => ({ entries: ['AlBasrah_AAS_v1'], setterId: 'u1', setterName: 'Admin', setAt: Date.now(), matchStart: T0, applied: false, roundEndedAt: null, ...over });
@@ -1323,4 +1328,146 @@ test('a new backup reaches the database before its file is overwritten', async (
   assert.equal(await env.plugin.runSync(), true);
   assert.equal(backupText(env), 'Narva_RAAS_v1\n');
   assert.equal(env.file(), `${MARKER}\nAlBasrah_AAS_v1\n`);
+});
+
+// ---- rotation: on the server ----
+
+// Freezes Date.now(); returns a function that moves it.
+function clock(t, iso) {
+  const real = Date.now;
+  let now = Date.parse(iso);
+  Date.now = () => now;
+  t.after(() => (Date.now = real));
+  return (next) => (now = Date.parse(next));
+}
+const rotEnv = (iso, over = {}) => makeEnv({ rotation: rotationFile(), layersJson: ROT, matchStart: Date.parse(iso) - 20 * 60e3, ...over });
+const listFile = (...entries) => renderList(entries, Buffer.from(ORIGINAL)).toString();
+const tick = (env) => env.plugin.enqueue(() => env.plugin.rotationTick());
+const setRotation = (env, o) => fs.writeFileSync(env.rotationPath, typeof o === 'string' ? o : JSON.stringify(o));
+
+test('rotation: the list in force goes live at start and at a schedule change', async (t) => {
+  const go = clock(t, '2026-12-22T15:50:00Z');
+  const filePath = folderWith({ 'LayerVotingLowPlayers.cfg': LOW, 'LayerVotingNight.cfg': NIGHT });
+  const env = await rotEnv('2026-12-22T15:50:00Z', { filePath });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+  assert.equal(sibling(env, 'LayerVotingLowPlayers.cfg'), LOW); // seed pool untouched
+  assert.equal(sibling(env, 'LayerVotingNight.cfg'), NIGHT);
+  assert.match(env.channel.sent.at(-1), /Next vote \(day, step 1\/1\):\n1\. `Narva_RAAS_v1`/);
+  const n = env.channel.sent.length;
+  await tick(env); // nothing changed: no write, no message
+  assert.equal(env.channel.sent.length, n);
+  assert.equal(env.rcon.calls.length, 1);
+  go('2026-12-22T16:00:30Z');
+  await tick(env);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.match(env.channel.sent.at(-1), /Next vote \(evening, step 1\/2\)/);
+});
+
+test('rotation: null and a cleared rotationPath bring the default list back', async (t) => {
+  const go = clock(t, '2026-12-22T12:00:00Z');
+  const rotation = rotationFile({ schedule: [{ from: '10:00', rotation: 'day' }, { from: '16:00', rotation: null }] });
+  const env = await rotEnv('2026-12-22T12:00:00Z', { rotation });
+  const { filePath } = env;
+  const state = env.row();
+  go('2026-12-22T16:01:00Z');
+  await tick(env);
+  assert.equal(env.file(), ORIGINAL);
+  await env.plugin.unmount();
+  const off = await makeEnv({ filePath, file: listFile('Narva_RAAS_v1'), state }); // no rotationPath
+  t.after(() => off.plugin.unmount());
+  assert.equal(off.file(), ORIGINAL);
+  assert.equal(off.row().rotation, null);
+});
+
+test('rotation: nothing changes while a vote runs', async (t) => {
+  const go = clock(t, '2026-12-22T15:55:00Z');
+  const env = await rotEnv('2026-12-22T15:55:00Z');
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  go('2026-12-22T16:01:00Z');
+  await tick(env);
+  assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+});
+
+test('rotation: an invalid file is reported once, the last valid version stays, also after a restart', async (t) => {
+  clock(t, '2026-12-22T12:00:00Z');
+  const env = await rotEnv('2026-12-22T12:00:00Z');
+  setRotation(env, '{ "timezone": ');
+  await tick(env);
+  await tick(env);
+  assert.equal(env.channel.sent.filter((m) => /rejected[\s\S]*last valid version stays in force/.test(m)).length, 1);
+  assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+  const state = env.row();
+  await env.plugin.unmount();
+  const again = await rotEnv('2026-12-22T12:00:00Z', { filePath: env.filePath, file: env.file(), state, rotation: '{' });
+  t.after(() => again.plugin.unmount());
+  assert.equal(again.file(), listFile('Narva_RAAS_v1'));
+  setRotation(again, rotationFile({ rotations: { ...rotationFile().rotations, day: { steps: [{ layers: ['Skorpo_RAAS_v1'] }] } } }));
+  await tick(again);
+  assert.ok(again.channel.sent.some((m) => m.includes('Rotation file loaded: day, step 1/1')));
+  assert.equal(again.file(), listFile('Skorpo_RAAS_v1')); // edited step: new list
+});
+
+test('rotation: missing file without a valid version keeps the default list', async (t) => {
+  clock(t, '2026-12-22T12:00:00Z');
+  const env = await makeEnv({ layersJson: ROT, extra: { rotationPath: path.join(TMP, 'nope.json') } });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  assert.ok(env.channel.sent.some((m) => /rejected[\s\S]*default list applies/.test(m)));
+});
+
+test('rotation: a layer source that is down does not reject the file', async (t) => {
+  clock(t, '2026-12-22T12:00:00Z');
+  const first = await rotEnv('2026-12-22T12:00:00Z');
+  const state = first.row();
+  await first.plugin.unmount();
+  const env = await rotEnv('2026-12-22T12:00:00Z', {
+    filePath: first.filePath, file: first.file(), state,
+    extra: { layerSources: ['https://x/main.json', 'https://x/mod.json'] },
+    fetch: async (url) => { // the source with Narva is down
+      if (url.includes('mod')) throw new Error('offline');
+      return new Response(JSON.stringify(LAYERS));
+    }
+  });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+  assert.ok(!env.channel.sent.some((m) => m.includes('rejected')));
+});
+
+test('rotation: a stored version with a layer that no longer exists falls back to the default list', async (t) => {
+  clock(t, '2026-12-22T12:00:00Z');
+  const first = await rotEnv('2026-12-22T12:00:00Z');
+  const state = first.row();
+  await first.plugin.unmount();
+  const env = await rotEnv('2026-12-22T12:00:00Z', {
+    filePath: first.filePath, file: first.file(), state,
+    layersJson: { Maps: ROT.Maps.filter((l) => l.rawName !== 'Narva_RAAS_v1') }
+  });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  assert.ok(env.channel.sent.some((m) => /Narva_RAAS_v1: unknown layer[\s\S]*default list applies/.test(m)));
+});
+
+test('rotation: editing keeps the step, a changed entry starts over', async (t) => {
+  clock(t, '2026-12-22T17:00:00Z');
+  const env = await rotEnv('2026-12-22T17:00:00Z');
+  t.after(() => env.plugin.unmount());
+  env.plugin.state.rotation.step = 1;
+  const { rotations } = rotationFile();
+  setRotation(env, rotationFile({ rotations: { ...rotations, evening: { steps: [...rotations.evening.steps, { layers: ['Skorpo_RAAS_v1'] }] } } }));
+  await tick(env);
+  assert.equal(env.row().rotation.step, 1);
+  assert.ok(env.channel.sent.some((m) => m.includes('Rotation file loaded: evening, step 2/3')));
+  setRotation(env, rotationFile({ schedule: [{ from: '15:00', rotation: 'evening' }] }));
+  await tick(env);
+  assert.equal(env.row().rotation.step, 0);
+});
+
+test('rotation: without a backup nothing is written', async (t) => {
+  clock(t, '2026-12-22T12:00:00Z');
+  const env = await rotEnv('2026-12-22T12:00:00Z', { file: '' });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), '');
+  assert.deepEqual(env.rcon.calls, []);
 });
