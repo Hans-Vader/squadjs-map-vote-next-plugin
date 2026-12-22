@@ -3206,3 +3206,151 @@ test('save now: a bot that may not attach files still tells the channel', async 
   assert.match(post, /\+ time zone: Europe\/Berlin/);
   assert.match(post, /could not be attached \(Missing Permissions\)/);
 });
+
+test('/rotation download: the file as it is, with errors and the last valid version if it is rejected', async (t) => {
+  clock(t, EVE);
+  const file = Buffer.from('\uFEFF' + JSON.stringify(rotationFile(), null, 2).replaceAll('\n', '\r\n'));
+  const env = await rotEnv(EVE, { rotation: file.toString() });
+  t.after(() => env.plugin.unmount());
+  const ed = editorOf(env);
+  const got = () => ed.files.map((f) => [f.name, f.attachment.toString()]);
+  await ed.command('download');
+  assert.deepEqual(got(), [['rotation.json', file.toString()]]);
+  assert.ok(ed.files[0].attachment.equals(file)); // byte for byte
+  assert.doesNotMatch(ed.text, /❌/);
+  setRotation(env, rotationFile({ timezone: 'Foo/Bar' }));
+  await ed.command('download');
+  assert.deepEqual(got().map(([name]) => name), ['rotation.json', 'rotation-last-valid.json']);
+  assert.equal(got()[1][1], file.toString());
+  assert.match(ed.text, /❌ .*not in use/);
+  assert.match(ed.text, /timezone: must be/);
+  setRotation(env, ''); // an empty file cannot be attached
+  await ed.command('download');
+  assert.deepEqual(got().map(([name]) => name), ['rotation-last-valid.json']);
+  fs.rmSync(env.rotationPath);
+  await ed.command('download');
+  assert.deepEqual(got().map(([name]) => name), ['rotation-last-valid.json']);
+  assert.match(ed.text, /missing/);
+  assert.equal(env.plugin.editors.size, 0);
+
+  const none = await rotEnv(EVE, { rotation: undefined, extra: { rotationPath: noFile() } });
+  t.after(() => none.plugin.unmount());
+  const other = await editorOf(none).command('download');
+  assert.match(other.text, /no file yet/i);
+  assert.deepEqual(other.files, []);
+});
+
+// An environment whose fetch() also serves uploads: ed.upload(content) runs /rotation upload with it.
+async function uploadEnv(t, over = {}) {
+  clock(t, EVE);
+  const served = new Map();
+  const layers = over.fetch ?? (async () => new Response(JSON.stringify(ROT)));
+  const env = await rotEnv(EVE, { ...over, fetch: async (url, opts) => (served.has(url) ? new Response(served.get(url)) : url.startsWith('https://cdn/') ? new Response('', { status: 404 }) : layers(url, opts)) });
+  t.after(() => env.plugin.unmount());
+  const ed = editorOf(env);
+  ed.upload = (content, size) => {
+    const url = `https://cdn/${served.size}`;
+    if (content !== null) served.set(url, content);
+    return ed.command('upload', { url, name: 'rotation.json', size: size ?? content?.length ?? 1 });
+  };
+  return { env, ed, disk: () => fs.readFileSync(env.rotationPath, 'utf8') };
+}
+
+test('/rotation upload: checked, shown, written exactly as sent', async (t) => {
+  const { env, ed, disk } = await uploadEnv(t);
+  const previous = disk();
+  const mine = JSON.stringify(withEvening({ steps: [{ layers: ['narva_raas_v1'] }] }), null, 7).replaceAll('\n', '\r\n');
+  await ed.upload(mine);
+  assert.match(ed.text, /Save the uploaded file\?/);
+  assert.match(ed.text, /\+ evening, step 1: Narva_RAAS_v1/);
+  assert.equal(nextLine(ed), 'evening, step 1/1 – its list changes.');
+  assert.deepEqual(['savenow', 'openedit', 'cancel', 'back'].map((a) => ed.part(a)?.label), ['Save now', 'Open in the editor', 'Cancel', undefined]);
+  assert.equal(disk(), previous);
+  await ed.press('savenow');
+  assert.equal(ed.text, 'Saved.');
+  assert.equal(disk(), mine);
+  assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+  assert.equal(env.channel.raw.find((m) => m.content.startsWith('📝')).files[0].attachment.toString(), previous);
+
+  await ed.upload(previous); // and back again with the file from the channel
+  await ed.press('cancel');
+  assert.equal(ed.text, 'Cancelled.');
+  assert.equal(disk(), mine);
+  await ed.upload(previous);
+  await ed.command('edit'); // Discord restarted: goes on with it
+  assert.match(ed.text, /Your draft from[^]*Save the uploaded file\?/);
+  await ed.press('savenow');
+  assert.equal(disk(), previous);
+});
+
+test('/rotation upload: opened in the editor', async (t) => {
+  const { env, ed, disk } = await uploadEnv(t);
+  const mine = rotationFile({ timezone: 'Europe/Berlin' });
+  await ed.upload(JSON.stringify(mine));
+  await ed.press('openedit');
+  assert.match(ed.text, /unsaved changes[^]*Europe\/Berlin/);
+  await ed.press('zone');
+  await ed.type({ zone: 'Europe/Paris' });
+  await ed.press('save');
+  assert.equal(ed.part('back').label, 'Back');
+  await ed.press('savenow');
+  assert.equal(disk(), renderRotation(parse(rotationFile({ timezone: 'Europe/Paris' })).config));
+
+  await ed.upload(disk().replaceAll(' ', '')); // only the formatting differs
+  await ed.press('openedit');
+  assert.equal(ed.part('save').disabled, true); // the editor would write what is there already
+});
+
+test('/rotation upload: refused files leave no draft', async (t) => {
+  const { env, ed, disk } = await uploadEnv(t);
+  const previous = disk();
+  await ed.upload(JSON.stringify(rotationFile({ timezone: 'Foo/Bar', scheduel: [] })));
+  assert.match(ed.text, /❌ .*nothing changed/i);
+  assert.match(ed.text, /unknown key "scheduel"[^]*timezone: must be/);
+  const steps = Array.from({ length: 60 }, (_, i) => ({ layers: [`Unknown_layer_number_${i}_v1`] }));
+  await ed.upload(JSON.stringify(withEvening({ steps })));
+  assert.equal(ed.files[0].name, 'errors.txt'); // the full list
+  assert.equal(ed.files[0].attachment.toString().split('\n').length, 60);
+  await ed.upload('x', 32 * 1024 + 1);
+  assert.match(ed.text, /33 KB.*32 KB/);
+  await ed.upload('x'.repeat(40 * 1024), 10); // the size given was wrong
+  assert.match(ed.text, /Could not get the file/);
+  await ed.upload(null);
+  assert.match(ed.text, /Could not get the file .*404/);
+  assert.equal(env.plugin.editors.size, 0);
+  assert.equal(disk(), previous);
+
+  await ed.upload(previous);
+  assert.match(ed.text, /already in use/);
+  assert.equal(ed.part('savenow').disabled, true);
+
+  await ed.command('edit');
+  await ed.press('cancel');
+  await ed.command('edit');
+  await ed.press('zone');
+  await ed.type({ zone: 'Europe/Berlin' });
+  await ed.upload(JSON.stringify(rotationFile({ timezone: 'Europe/Rome' })));
+  assert.match(ed.text, /unsaved changes.*\/rotation edit/);
+  assert.equal(draftOf(env).timezone, 'Europe/Berlin');
+});
+
+test('/rotation upload: a file that needs a missing layer source is not called broken', async (t) => {
+  const { env, ed } = await uploadEnv(t, {
+    extra: { layerSources: ['http://a', 'http://mod'] },
+    fetch: async (url) => {
+      if (url === 'http://mod') throw new Error('offline');
+      return new Response(JSON.stringify(ROT));
+    }
+  });
+  await ed.upload(JSON.stringify(withEvening({ steps: [{ layers: ['Mod_AAS_v1'] }] })));
+  assert.equal(ed.text, 'A layer source is unreachable, the file cannot be checked. Try again in a few minutes.');
+  assert.equal(env.plugin.editors.size, 0);
+});
+
+test('editor: a draft too large for the database cannot be saved', async (t) => {
+  const { env, ed } = await editorOn(t);
+  redraft(env, withEvening({ steps: Array.from({ length: 700 }, () => ({ maps: ['Kokan', 'Mestia'], modes: ['AAS'] })) }));
+  await ed.command('edit');
+  assert.match(ed.text, /❌ Cannot be saved yet:\n• the file has \d+ KB, at most 32 KB are possible/);
+  assert.equal(ed.part('save').disabled, true);
+});

@@ -265,10 +265,13 @@ export function pickerView(draft, index) {
 
 // ---- rotation editor: draft ----
 
+export const MAX_FILE = 32 * 1024; // bytes; the text also has to fit into the plugin's database row
+
 // `config` has the shape of parseRotation(), so the file's own rules can check it after every change.
-// `disk` is the file as it was read, to notice at Save that someone else changed it; `opened` is the file as text,
-// null = there is no valid one, so saving makes sense without a change.
-export function newEditor({ config, disk, opened = renderRotation(config), mustSave = false, banner = '' }) {
+// `disk` is the file as it was read, to notice at Save that someone else changed it. The draft counts as changed while
+// its text is not `opened`; mustSave: saving makes sense without a change, because the file is broken or missing.
+// `upload` is an uploaded file: it is saved byte for byte, unless it is opened in the editor.
+export function newEditor({ config, disk, opened = renderRotation(config), mustSave = false, banner = '', upload = null }) {
   return {
     token: randomUUID().slice(0, 8),
     rev: 0, // counts the clicks that were taken; part of the custom IDs, so an outdated screen cannot do anything
@@ -276,13 +279,14 @@ export function newEditor({ config, disk, opened = renderRotation(config), mustS
       return `mvr:${this.token}:${this.rev}`;
     },
     config: structuredClone(config),
+    upload,
     disk,
     opened,
     mustSave,
     banner, // first line of the overview
     notice: '', // shown once
     seen: undefined, // the file as it was found changed at Save
-    screen: 'overview',
+    screen: upload ? 'save' : 'overview',
     page: 0, // of the screen's long menu
     entry: null, // schedule entry being edited: { at, days, hour, minute, rotation }, at = its position
     name: null, // rotation being edited
@@ -296,7 +300,8 @@ export function newEditor({ config, disk, opened = renderRotation(config), mustS
   };
 }
 
-export const editorText = (d) => renderRotation(d.config);
+export const editorFile = (d) => d.upload ?? Buffer.from(renderRotation(d.config)); // what Save now writes
+export const editorText = (d) => editorFile(d).toString();
 export const isChanged = (d) => editorText(d) !== d.opened;
 
 // After /rotation edit was run again: the draft goes on in the new message, the older one expires.
@@ -314,13 +319,25 @@ export const oneLine = (text, max = 300) => {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 };
 
-// The difference as part of a message. What does not fit is attached in full.
-export function diffBlock(diff) {
-  const lines = diff.map((line) => oneLine(line, Infinity));
+// Lines as part of a message. If they do not fit, all of them are attached as a file.
+export function fitLines(raw, name) {
+  const lines = raw.map((line) => oneLine(line, Infinity));
   const text = clipLines(lines.map((line) => oneLine(line)), 1000);
   const full = lines.join('\n');
-  return { text: `\`\`\`diff\n${text}\n\`\`\``, files: text === full ? [] : [{ attachment: Buffer.from(full), name: 'changes.txt' }] };
+  return { text, files: text === full ? [] : [{ attachment: Buffer.from(full), name }] };
 }
+
+export function diffBlock(diff) {
+  const { text, files } = fitLines(diff, 'changes.txt');
+  return { text: `\`\`\`diff\n${text}\n\`\`\``, files };
+}
+
+function checkDraft(d, ctx) {
+  const file = editorFile(d);
+  if (file.length <= MAX_FILE) return ctx.check(file);
+  return { config: null, errors: [tooLarge(file.length)] };
+}
+export const tooLarge = (bytes) => `the file has ${Math.ceil(bytes / 1024)} KB, at most ${MAX_FILE / 1024} KB are possible`;
 
 // An input window; it must be the first answer to a click. fields: [{ key, label, value, … }]
 const ask = (d, action, title, fields) => ({
@@ -380,7 +397,7 @@ const SCREENS = {
   overview: {
     view(d, ctx) {
       const { schedule, rotations, timezone } = d.config;
-      const { errors } = ctx.check(editorText(d));
+      const { errors } = checkDraft(d, ctx);
       const changed = isChanged(d);
       const lines = [];
       if (d.banner) lines.push(d.banner);
@@ -738,19 +755,21 @@ const SCREENS = {
 
   save: {
     view(d, ctx) {
-      const { config, errors } = ctx.check(editorText(d));
+      const { config, errors } = checkDraft(d, ctx);
+      const leave = d.upload ? [button(d, 'openedit', 'Open in the editor'), button(d, 'cancel', 'Cancel', { style: 4 })] : [button(d, 'back', 'Back')];
       const buttons = (disabled) => [
         row(
           button(d, 'savenow', 'Save now', { style: 3, disabled }),
           ...(d.notice ? [button(d, 'mydraft', 'Download my draft')] : []), // saving failed
-          button(d, 'back', 'Back')
+          ...leave
         )
       ];
       if (!config) return { lines: [], foot: errorLines(errors), rows: buttons(true) };
+      if (!isChanged(d) && !d.mustSave) return { lines: ['This is the file already in use, there is nothing to save.'], rows: buttons(true) };
       const diff = diffRotation(ctx.inForce, config);
       const { text, files } = diffBlock(diff);
       return {
-        lines: diff.length ? ['**Save these changes?**', text] : ['**Save the file?** No differences to the version in force.'],
+        lines: [`**Save ${d.upload ? 'the uploaded file' : 'these changes'}?**`, diff.length ? text : 'No differences to the version in force.'],
         foot: ctx.nextVote(config),
         rows: buttons(false),
         files
@@ -758,6 +777,13 @@ const SCREENS = {
     },
     on: {
       savenow: () => ({ run: 'save' }),
+      openedit(d, { ctx }) {
+        const { config } = ctx.check(d.disk);
+        d.opened = config && renderRotation(config);
+        d.upload = null;
+        go(d, 'overview');
+      },
+      cancel: () => ({ close: 'Cancelled.' }),
       mydraft: () => ({ run: 'download' }),
       back: (d) => go(d, 'overview')
     }
@@ -766,7 +792,7 @@ const SCREENS = {
   // someone else changed the file since the draft was opened: d.seen instead of d.disk
   conflict: {
     view(d, ctx) {
-      const { config } = ctx.check(editorText(d));
+      const { config } = checkDraft(d, ctx);
       const now = ctx.check(d.seen);
       const diff = now.config && config ? diffRotation(now.config, config) : [];
       const { text, files } = diffBlock(diff);
@@ -803,7 +829,7 @@ function moveStep(d, by) {
   d.step += by;
 }
 
-// ctx: { index, check(text) → { config, errors }, now: { text, step } | null, sourceMissing, inForce: config | null,
+// ctx: { index, check(file) → { config, errors }, now: { text, step } | null, sourceMissing, inForce: config | null,
 //        nextVote(config) → lines }
 export function editorView(d, ctx) {
   const { lines, rows, foot = [], files = [] } = SCREENS[d.screen].view(d, ctx);

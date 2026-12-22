@@ -11,15 +11,18 @@ import {
   continueEditor,
   diffBlock,
   editorClick,
-  editorText,
+  editorFile,
   editorView,
+  fitLines,
   isChanged,
   listView,
+  MAX_FILE,
   newDraft,
   newEditor,
   oneLine,
   pickerStep,
   pickerView,
+  tooLarge,
   unitsFor
 } from './map-vote-next-screens.mjs';
 
@@ -119,8 +122,9 @@ export function buildLayerIndex(sources) {
   return index;
 }
 
-// Parses a fetch Response as JSON, but gives up once the body passes max bytes (also when Content-Length lies).
-async function readJsonCapped(res, max) {
+// The body of a fetch Response, but gives up once it passes max bytes (also when Content-Length lies).
+async function readCapped(res, max) {
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   if (Number(res.headers.get('content-length')) > max) throw new Error(`larger than ${max} bytes`);
   const chunks = [];
   let size = 0;
@@ -129,7 +133,7 @@ async function readJsonCapped(res, max) {
     if (size > max) throw new Error(`larger than ${max} bytes`); // leaving the loop cancels the stream
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks);
 }
 
 // '4.0x4.0 km' → 4 (larger side); abs() tolerates a sign typo upstream, 0 or unparseable → null.
@@ -389,8 +393,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       if (this.sourceIndexes.has(url)) continue;
       try {
         const res = await fetch(url, { signal: AbortSignal.timeout(15e3) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await readJsonCapped(res, MAX_SOURCE_BYTES);
+        const json = JSON.parse((await readCapped(res, MAX_SOURCE_BYTES)).toString());
         const maps = json?.Maps ?? json;
         if (!Array.isArray(maps)) throw new Error('no Maps array');
         this.sourceIndexes.set(url, buildLayerIndex([maps]));
@@ -666,7 +669,65 @@ export default class MapVoteNext extends DiscordBasePlugin {
       return;
     }
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    if (interaction.options.getSubcommand() === 'edit') await this.openEditor(interaction);
+    const sub = interaction.options.getSubcommand();
+    if (sub === 'edit') await this.openEditor(interaction);
+    else if (sub === 'download') await this.downloadRotation(interaction);
+    else if (sub === 'upload') await this.uploadRotation(interaction);
+  }
+
+  async downloadRotation(interaction) {
+    await this.ensureLayers();
+    const disk = await this.readRotationFile();
+    const { config, errors, unsure } = this.checkRotation(disk);
+    const last = config ? null : this.state.rotation?.raw;
+    const files = [];
+    if (disk?.length) files.push({ attachment: disk, name: 'rotation.json' }); // Discord refuses empty files
+    if (last && last !== disk?.toString()) files.push({ attachment: Buffer.from(last), name: 'rotation-last-valid.json' });
+    let content;
+    if (config) content = 'The rotation file. Send a changed version back with `/rotation upload`.';
+    else if (disk === null) content = last ? 'The file is missing. This is the last valid version.' : 'There is no file yet. `/rotation edit` creates one.';
+    else if (unsure) content = CANNOT_CHECK_TEXT;
+    else {
+      const list = fitLines(errors.map((e) => `• ${e}`), 'errors.txt');
+      files.push(...list.files);
+      content = `❌ The file on the disk has errors and is not in use:\n${list.text}\n${last ? 'The last valid version is attached.' : 'There is no valid version.'}`;
+    }
+    await interaction.editReply({ content, files });
+  }
+
+  async uploadRotation(interaction) {
+    const user = interaction.user.id;
+    const old = this.openDraft(user);
+    if (old?.busy) return interaction.editReply(BUSY_TEXT);
+    if (old && !old.upload && isChanged(old)) {
+      return interaction.editReply('You have a draft with unsaved changes. Open it with `/rotation edit`, then save or cancel it.');
+    }
+    const file = interaction.options.getAttachment('file');
+    if (file.size > MAX_FILE) return interaction.editReply(`❌ Nothing changed: ${tooLarge(file.size)}.`);
+    let upload;
+    try {
+      upload = await readCapped(await fetch(file.url, { signal: AbortSignal.timeout(15e3) }), MAX_FILE);
+    } catch (err) {
+      return interaction.editReply(`❌ Could not get the file from Discord (${err.message}). Please try again.`);
+    }
+    await this.ensureLayers();
+    if (this.layers.size === 0) return interaction.editReply(SOURCE_DOWN_TEXT);
+    await this.enqueue(() => this.rotationTick()); // a hand edit made just now comes into force first
+    const { config, errors, unsure } = this.checkRotation(upload);
+    if (!config) {
+      const { text, files } = fitLines(errors.map((e) => `• ${e}`), 'errors.txt');
+      return interaction.editReply(unsure ? CANNOT_CHECK_TEXT : { content: `❌ The file has errors, nothing changed:\n${text}`, files });
+    }
+    const disk = await this.readRotationFile();
+    const draft = newEditor({ config, disk, upload, opened: Buffer.isBuffer(disk) ? disk.toString() : null });
+    this.editors.set(user, draft);
+    await interaction.editReply(editorView(draft, this.editorContext()));
+  }
+
+  // The draft an admin can go on with, if there is one.
+  openDraft(user) {
+    const draft = this.editors.get(user);
+    return draft && Date.now() - draft.touchedAt <= EDITOR_TTL ? draft : null;
   }
 
   // The rotation file as it is on the disk: Buffer, null = missing, Error = cannot be read.
@@ -683,7 +744,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return { config, errors, unsure };
   }
 
-  // What a new draft starts from, see newEditor(); { refused: text } if there is nothing safe to start from.
+  // What a new draft starts from, see newEditor(); { refused: answer } if there is nothing safe to start from.
   async editorStart() {
     await this.ensureLayers();
     if (this.layers.size === 0) return { refused: SOURCE_DOWN_TEXT };
@@ -701,8 +762,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
       const config = { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, schedule: [], rotations: new Map() };
       return { config, disk, mustSave: true, banner: 'There is no file yet. Saving creates it.' };
     }
+    const { text, files } = fitLines(file.errors.map((e) => `• ${e}`), 'errors.txt');
     const help = 'Get it with `/rotation download`, correct it and send it back with `/rotation upload`.';
-    return { refused: clipLines(['❌ The rotation file has errors, and there is no valid version:', ...file.errors.map((e) => `• ${oneLine(e)}`)], 1800) + `\n${help}` };
+    return { refused: { content: `❌ The rotation file has errors, and there is no valid version:\n${text}\n${help}`, files } };
   }
 
   // What the screens need to know besides the draft.
@@ -730,10 +792,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async openEditor(interaction) {
     const user = interaction.user.id;
-    let draft = this.editors.get(user);
+    let draft = this.openDraft(user);
     if (draft?.busy) return interaction.editReply(BUSY_TEXT);
-    const open = draft && Date.now() - draft.touchedAt <= EDITOR_TTL && (isChanged(draft) || draft.screen !== 'overview');
-    if (open) {
+    if (draft && (isChanged(draft) || draft.screen !== 'overview')) {
       continueEditor(draft);
     } else {
       this.editors.delete(user);
@@ -752,8 +813,8 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
     if (!this.isAdmin(interaction.member)) return ephemeral(notAllowed('/rotation'));
     const [, token, rev, action, ...arg] = interaction.customId.split(':');
-    const draft = this.editors.get(user);
-    if (!draft || draft.token !== token || Date.now() - draft.touchedAt > EDITOR_TTL) return ephemeral(EDITOR_EXPIRED_TEXT);
+    const draft = this.openDraft(user);
+    if (draft?.token !== token) return ephemeral(EDITOR_EXPIRED_TEXT);
     if (draft.busy) return ephemeral(BUSY_TEXT);
     draft.touchedAt = Date.now();
     const ctx = this.editorContext();
@@ -765,7 +826,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       return interaction.update({ content: result.close, components: [], attachments: [] });
     }
     if (result?.run === 'download') {
-      const files = [{ attachment: Buffer.from(editorText(draft)), name: 'rotation.json' }];
+      const files = [{ attachment: editorFile(draft), name: 'rotation.json' }];
       return interaction.reply({ content: 'Your draft. It is not saved.', files, flags: MessageFlags.Ephemeral });
     }
     if (result?.run === 'save') return this.saveEditor(interaction, draft);
@@ -791,7 +852,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   // Runs in the queue. false = nothing saved, the draft's screen says why.
   async saveRotation(draft, name) {
-    const buf = Buffer.from(editorText(draft));
+    const buf = editorFile(draft);
     const { config } = this.checkRotation(buf);
     if (!config) {
       draft.screen = 'save'; // lists the errors
