@@ -3,7 +3,7 @@
 // Ends in .mjs on purpose: SquadJS imports every *.js in plugins/ as a plugin.
 import { randomUUID } from 'node:crypto';
 
-import { DAYS, entryText, HISTORY_MAX, renderRotation, repeatText, stepText, WEEKDAYS } from './map-vote-next-rotation.mjs';
+import { DAYS, entryText, HISTORY_MAX, layerNames, renderRotation, repeatText, stepText, WEEKDAYS } from './map-vote-next-rotation.mjs';
 
 const NONE = '__none';
 const ALL = '__all';
@@ -285,6 +285,10 @@ export function newEditor({ config, disk, opened = renderRotation(config), mustS
     page: 0, // of the screen's long menu
     entry: null, // schedule entry being edited: { at, days, hour, minute, rotation }, at = its position
     name: null, // rotation being edited
+    step: null, // position of the step being edited, 'seed' = after seed
+    pick: null, // fixed layers of the step: a draft of the layer picker
+    work: null, // maps and modes of the step: { maps, modes }
+    rule: null, // exclusion being put together: { faction, unit }, faction '*' = all
     openedAt: Date.now(),
     touchedAt: Date.now(),
     busy: false
@@ -330,15 +334,34 @@ function tryChange(d, ctx, path, change) {
 const go = (d, screen) => void Object.assign(d, { screen, page: 0 });
 
 // A menu over the draft's own lists, with pages. Values are positions: names from the file can be anything.
-function listMenu(d, action, placeholder, texts, { first = [], what, ...rest } = {}) {
+function listMenu(d, action, placeholder, texts, { first = [], what, chosen } = {}) {
   const options = texts.map((text, i) => ({ label: oneLine(text, 100), value: String(i) }));
   const page = pageOf(options, d.page, 25 - first.length);
-  return { menu: row(select(d, action, placeholder, [...first, ...page.list], rest)), more: page.more ? [button(d, 'more', `More ${what}`)] : [] };
+  const shown = [...first, ...page.list];
+  const elsewhere = shown.some((o) => o.value === chosen) ? undefined : options.find((o) => o.value === chosen);
+  return {
+    menu: row(select(d, action, elsewhere ? `${placeholder}: ${elsewhere.label}` : placeholder, shown, { chosen: elsewhere ? undefined : chosen })),
+    more: page.more ? [button(d, 'more', `More ${what}`)] : []
+  };
 }
 
 const names = (d) => [...d.config.rotations.keys()];
 const entriesOf = (d, name) => d.config.schedule.filter((entry) => entry.rotation === name).map((entry) => oneLine(entryText(entry)));
 const numberedLines = (texts) => texts.map((text, i) => `${i + 1}. ${oneLine(text)}`);
+const rotationOf = (d) => d.config.rotations.get(d.name);
+const stepOf = (d) => (d.step === 'seed' ? rotationOf(d).afterSeed : rotationOf(d).steps[d.step]);
+const stepName = (d) => `${oneLine(d.name, 60)}, ${d.step === 'seed' ? 'after seed' : `step ${d.step + 1}`}`;
+function setStep(d, step) {
+  if (d.step === 'seed') rotationOf(d).afterSeed = step;
+  else rotationOf(d).steps[d.step] = step;
+  go(d, 'rotation');
+}
+// The choice after a click in a menu with several choices: what the menu did not show stays, also in its place.
+const chooseFrom = (shown, before, input) => [
+  ...before.filter((x) => !shown.includes(x) || input.includes(x)),
+  ...input.filter((x) => !before.includes(x))
+];
+const factionsOf = (units) => [...units.keys()].sort((a, b) => a.localeCompare(b));
 const twoDigits = (n) => String(n).padStart(2, '0');
 
 // Each screen: `view` returns { lines, rows, foot }, foot = lines that must not be cut off; `on` holds what its buttons
@@ -414,10 +437,9 @@ const SCREENS = {
     view(d) {
       const { at, days, hour, minute, rotation } = d.entry;
       const ready = days.length && hour !== null && rotation !== undefined;
-      const chosen = rotation === null ? 'pause' : String(names(d).indexOf(rotation));
+      const chosen = rotation === undefined ? undefined : rotation === null ? 'pause' : String(names(d).indexOf(rotation));
       const first = [{ label: 'Pause (default list)', value: 'pause' }];
-      const placeholder = typeof rotation === 'string' ? `Rotation: ${oneLine(rotation, 100)}` : 'Rotation';
-      const { menu, more } = listMenu(d, 'rot', placeholder, names(d), { first, what: 'rotations', chosen });
+      const { menu, more } = listMenu(d, 'rot', 'Rotation', names(d), { first, what: 'rotations', chosen });
       const time = (n, step) => Array.from({ length: n / step }, (_, i) => twoDigits(i * step));
       const minutes = [...new Set([...time(60, 5), minute])].sort(); // a minute from the file stays possible
       const options = (values, label) => values.map((value) => ({ label: label(value), value: String(value) }));
@@ -486,7 +508,7 @@ const SCREENS = {
 
   rotation: {
     view(d) {
-      const { exclude, noRepeat, afterSeed, steps } = d.config.rotations.get(d.name);
+      const { exclude, noRepeat, afterSeed, steps } = rotationOf(d);
       const used = entriesOf(d, d.name);
       const texts = steps.map(stepText);
       const { menu, more } = listMenu(d, 'step', 'Step to change', texts.map((text, i) => `${i + 1}. ${text}`), { what: 'steps' });
@@ -513,7 +535,7 @@ const SCREENS = {
     },
     on: {
       repeat(d) {
-        const field = (key) => ({ key, label: `Same ${key} not again for … rounds (0–${HISTORY_MAX})`, value: String(d.config.rotations.get(d.name).noRepeat[key]), max_length: 5, required: false });
+        const field = (key) => ({ key, label: `Same ${key} not again for … rounds (0–${HISTORY_MAX})`, value: String(rotationOf(d).noRepeat[key]), max_length: 5, required: false });
         return ask(d, 'repeatset', 'No repeat', [field('map'), field('layer')]);
       },
       repeatset(d, { input, ctx }) {
@@ -523,12 +545,169 @@ const SCREENS = {
         };
         tryChange(d, ctx, `rotations.${d.name}.noRepeat`, (config) => (config.rotations.get(d.name).noRepeat = { map: rounds('map'), layer: rounds('layer') }));
       },
+      step(d, { input: [at] }) {
+        d.step = Number(at);
+        go(d, 'step');
+      },
+      stepadd(d) {
+        d.step = rotationOf(d).steps.length;
+        go(d, 'step');
+      },
+      seed(d) {
+        d.step = 'seed';
+        go(d, 'step');
+      },
+      exclusions(d) {
+        d.rule = { faction: null, unit: null };
+        go(d, 'exclusions');
+      },
       drop(d) {
         const used = entriesOf(d, d.name);
         if (used.length) d.notice = oneLine(`❌ Still in the schedule: ${used.join(', ')}`);
         else go(d, 'drop');
       },
       back: (d) => go(d, 'rotations')
+    }
+  },
+
+  step: {
+    view(d) {
+      const step = stepOf(d);
+      const back = button(d, 'back', 'Back');
+      if (!step) {
+        return {
+          lines: [`**${stepName(d)}** – what is up for vote?`, 'Fixed layers: exactly these.', 'Maps and modes: each time one random layer per map.'],
+          rows: [row(button(d, 'newfixed', 'Fixed layers', { style: 1 }), button(d, 'newmaps', 'Maps and modes', { style: 1 }), back)]
+        };
+      }
+      const order =
+        d.step === 'seed'
+          ? []
+          : [button(d, 'stepup', 'Up', { disabled: d.step === 0 }), button(d, 'stepdown', 'Down', { disabled: d.step === rotationOf(d).steps.length - 1 })];
+      return {
+        lines: [`**${stepName(d)}**`, oneLine(stepText(step), 1500)],
+        rows: [row(button(d, 'stepedit', 'Edit', { style: 1 }), ...order, button(d, 'steprm', 'Remove', { style: 4 }), back)]
+      };
+    },
+    on: {
+      newfixed(d) {
+        d.pick = newDraft(stepOf(d)?.layers, { title: stepName(d), set: 'Done', cancel: 'Back' });
+        go(d, 'layers');
+      },
+      newmaps(d) {
+        d.work = { maps: stepOf(d)?.maps ?? [], modes: stepOf(d)?.modes ?? [] };
+        go(d, 'maps');
+      },
+      stepedit: (d) => SCREENS.step.on[stepOf(d).layers ? 'newfixed' : 'newmaps'](d),
+      stepup: (d) => moveStep(d, -1),
+      stepdown: (d) => moveStep(d, 1),
+      steprm(d) {
+        if (d.step === 'seed') rotationOf(d).afterSeed = null;
+        else rotationOf(d).steps.splice(d.step, 1);
+        go(d, 'rotation');
+      },
+      back: (d) => go(d, 'rotation')
+    }
+  },
+
+  // the screens of /nextvote set, on a draft of their own
+  layers: {
+    view(d, { index }) {
+      d.pick.base = `${d.base}:pick`;
+      const { content, components } = pickerView(d.pick, index);
+      return { lines: content.split('\n'), rows: components };
+    },
+    on: {
+      pick(d, { arg, input }) {
+        const [action] = arg.split(':');
+        if (action === 'set') setStep(d, { layers: d.pick.entries });
+        else if (action === 'cancel') go(d, 'step');
+        else pickerStep(d.pick, action, input[0]);
+      }
+    }
+  },
+
+  maps: {
+    view(d, { index }) {
+      const { maps, modes } = d.work;
+      const option = (name) => ({ label: name, value: name });
+      const rows = [];
+      let more = false;
+      for (const [bucket, known] of Object.entries(mapsBySize(index))) {
+        if (!known.length) continue;
+        const page = pageOf(known, d.page);
+        more ||= page.more;
+        rows.push(row(select(d, `maps:${bucket}`, `${BUCKET_LABELS[bucket]} (${known.length})`, page.list.map(option), { many: true, chosen: maps })));
+      }
+      rows.push(row(select(d, 'modes', 'Modes', pageOf(layerNames(index).modes, 0).list.map(option), { many: true, chosen: modes })));
+      const empty = maps.filter((map) => modes.length && ![...index.values()].some((l) => l.pickable && l.mapName === map && modes.includes(l.gamemode)));
+      rows.push(
+        row(
+          button(d, 'mapsdone', 'Done', { style: 1, disabled: !maps.length || !modes.length || empty.length > 0 }),
+          ...(more ? [button(d, 'more', 'More maps')] : []),
+          button(d, 'back', 'Back')
+        )
+      );
+      return {
+        lines: [
+          `**${stepName(d)}** – one random layer per map, at most six maps per vote`,
+          `Maps: ${oneLine(maps.join(', ') || 'none yet', 1000)}`,
+          `Modes: ${oneLine(modes.join(', ') || 'none yet')}`,
+          ...(empty.length ? [oneLine(`❌ ${empty.join(', ')} ${empty.length === 1 ? 'has' : 'have'} no layer in ${modes.join(', ')}.`)] : [])
+        ],
+        rows
+      };
+    },
+    on: {
+      maps: (d, { arg, input, ctx }) => void (d.work.maps = chooseFrom(pageOf(mapsBySize(ctx.index)[arg], d.page).list, d.work.maps, input)),
+      modes: (d, { input, ctx }) => void (d.work.modes = chooseFrom(pageOf(layerNames(ctx.index).modes, 0).list, d.work.modes, input)),
+      mapsdone: (d) => setStep(d, d.work),
+      back: (d) => go(d, 'step')
+    }
+  },
+
+  exclusions: {
+    view(d, { index }) {
+      const { units } = layerNames(index);
+      const { exclude } = rotationOf(d);
+      const { faction, unit } = d.rule;
+      const factions = factionsOf(units);
+      const rule = sideText(d.rule); // null = no faction yet, undefined = a unit is missing
+      const hint = rule === undefined ? 'Pick a unit.' : exclude.includes(rule) ? 'Already excluded.' : '';
+      const own = faction === null ? [] : faction === '*' ? [...new Set([...units.values()].flat())] : [WHOLE, ...units.get(faction)];
+      const chosen = faction === null ? undefined : faction === '*' ? ALL : String(factions.indexOf(faction));
+      const { menu, more } = listMenu(d, 'rulef', 'Faction', factions, { first: [{ label: 'All factions', value: ALL }], what: 'factions', chosen });
+      const rules = listMenu(d, 'rulerm', 'Remove a rule', exclude, { what: 'rules' });
+      const unitOptions = own.map((u) => ({ label: u === WHOLE ? 'Whole faction' : u, value: u }));
+      return {
+        lines: [
+          `**${oneLine(d.name, 60)}, exclusions** – not offered to either team while this rotation is in force`,
+          ...(exclude.length ? numberedLines(exclude) : ['Nothing excluded.']),
+          ...(hint ? [hint] : [])
+        ],
+        rows: [
+          menu,
+          row(
+            select(d, 'ruleu', 'Unit', unitOptions, {
+              chosen: unit ?? (faction && faction !== '*' ? WHOLE : undefined),
+              placeholderOption: { label: 'Pick a faction first', value: NONE }
+            })
+          ),
+          rules.menu,
+          row(button(d, 'ruleadd', 'Add', { style: 1, disabled: rule == null || Boolean(hint) }), ...(more.length ? more : rules.more), button(d, 'back', 'Back'))
+        ]
+      };
+    },
+    on: {
+      rulef: (d, { input: [value], ctx }) =>
+        void (d.rule = { faction: value === ALL ? '*' : factionsOf(layerNames(ctx.index).units)[value], unit: null }),
+      ruleu: (d, { input: [value] }) => void (d.rule.unit = value === WHOLE ? null : value),
+      ruleadd(d) {
+        rotationOf(d).exclude.push(sideText(d.rule));
+        d.rule = { faction: null, unit: null };
+      },
+      rulerm: (d, { input: [at] }) => void rotationOf(d).exclude.splice(at, 1),
+      back: (d) => go(d, 'rotation')
     }
   },
 
@@ -547,7 +726,13 @@ const SCREENS = {
   }
 };
 
-// ctx: { check(text) → { config, errors }, now: { text, step } | null, sourceMissing }
+function moveStep(d, by) {
+  const { steps } = rotationOf(d);
+  [steps[d.step], steps[d.step + by]] = [steps[d.step + by], steps[d.step]];
+  d.step += by;
+}
+
+// ctx: { index, check(text) → { config, errors }, now: { text, step } | null, sourceMissing }
 export function editorView(d, ctx) {
   const { lines, rows, foot = [] } = SCREENS[d.screen].view(d, ctx);
   const end = foot.length ? `\n${clipLines(foot, 1000)}` : '';

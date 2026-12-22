@@ -699,7 +699,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   // What the screens need to know besides the draft.
   editorContext() {
-    return { check: (text) => this.checkRotation(text), now: this.runningEntry(), sourceMissing: this.sourceIndexes.size < this.sources.length };
+    return {
+      index: this.layers,
+      check: (text) => this.checkRotation(text),
+      now: this.runningEntry(),
+      sourceMissing: this.sourceIndexes.size < this.sources.length
+    };
   }
 
   // The schedule entry in force, in the words of the editor.

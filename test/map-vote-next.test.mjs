@@ -2229,6 +2229,11 @@ function editorOf(env, user = 'u1') {
       if (c.type === 3) for (const v of values) assert.ok(c.options.some((o) => o.value === v), `no option ${v} in ${action}`);
       return ed.send(click(c.custom_id, values));
     },
+    // like press(), but by what the options say
+    choose(action, ...labels) {
+      const { options } = ed.part(action);
+      return ed.press(action, ...labels.map((label) => (options.find((o) => o.label === label) ?? assert.fail(`no "${label}" in ${options.map((o) => o.label)}`)).value));
+    },
     // fills in the open input window; fields left out keep what is in them
     type(fields) {
       const inputs = new Map(ed.modal.components.map((r) => [r.components[0].custom_id, r.components[0]]));
@@ -2655,4 +2660,174 @@ test('editor: more than 25 entries, rotations and steps', async (t) => {
   await ed.press('rotation', '0');
   await ed.press('more');
   assert.equal(ed.part('step').options.at(-1).value, '29');
+});
+
+// Opens a rotation in the editor.
+async function rotationScreen(t, name, rotation, over) {
+  const { env, ed } = await editorOn(t, rotation, over);
+  await ed.press('rotations');
+  await ed.choose('rotation', name);
+  return { env, ed, steps: () => draftOf(env).rotations[name].steps };
+}
+
+test('editor: a step with fixed layers uses the screens of /nextvote set', async (t) => {
+  const { env, ed, steps } = await rotationScreen(t, 'evening');
+  await ed.press('stepadd');
+  await ed.press('newfixed');
+  assert.match(ed.text, /evening, step 3 \(0\/6\)/);
+  assert.equal(ed.part('pick:set').label, 'Done');
+  assert.equal(ed.part('pick:cancel').label, 'Back');
+  await ed.press('pick:addex');
+  await ed.press('pick:map:medium', 'Harju');
+  await ed.press('pick:layer', 'Harju_AAS_v1');
+  await ed.press('pick:next');
+  await ed.press('pick:t1f', 'RGF');
+  await ed.press('pick:t1u', 'Armored');
+  await ed.press('pick:t2f', '__all');
+  await ed.press('pick:t2u', 'AirAssault');
+  await ed.press('pick:take');
+  await ed.press('pick:add');
+  await ed.press('pick:map:medium', 'Narva');
+  await ed.press('pick:layer', 'Narva_RAAS_v1');
+  await ed.press('pick:take');
+  assert.equal(steps().length, 2); // nothing before Done
+  await ed.press('pick:set');
+  assert.deepEqual(steps()[2], { layers: ['Harju_AAS_v1|RGF+Armored|+AirAssault', 'Narva_RAAS_v1'] });
+  assert.match(ed.text, /3\. Harju_AAS_v1\|RGF\+Armored\|\+AirAssault, Narva_RAAS_v1/);
+
+  await ed.press('step', '0');
+  assert.match(ed.text, /Kokan_AAS_v1, Mestia_AAS_v1/);
+  await ed.press('stepedit');
+  await ed.press('pick:rm');
+  await ed.press('pick:rmpick', '0');
+  await ed.press('pick:rmyes');
+  await ed.press('pick:cancel');
+  assert.deepEqual(steps()[0], rotationFile().rotations.evening.steps[0]); // Back keeps the old step
+  assert.ok(ed.part('stepedit'));
+  assert.equal(env.plugin.drafts.size, 0); // the draft of /nextvote set is another one
+});
+
+test('editor: a step with maps and modes', async (t) => {
+  const { ed, steps } = await rotationScreen(t, 'day');
+  await ed.press('stepadd');
+  await ed.press('newmaps');
+  assert.equal(ed.part('mapsdone').disabled, true);
+  await ed.press('maps:medium', 'Mestia', 'Skorpo');
+  assert.equal(ed.part('mapsdone').disabled, true); // no mode yet
+  await ed.choose('modes', 'AAS');
+  assert.match(ed.text, /Skorpo has no layer in AAS/);
+  assert.equal(ed.part('mapsdone').disabled, true);
+  await ed.choose('modes', 'AAS', 'RAAS');
+  assert.doesNotMatch(ed.text, /no layer/);
+  await ed.press('mapsdone');
+  assert.deepEqual(steps()[1], { maps: ['Mestia', 'Skorpo'], modes: ['AAS', 'RAAS'] });
+  await ed.press('step', '1');
+  await ed.press('stepedit');
+  assert.deepEqual([chosen(ed.part('maps:medium')), chosen(ed.part('modes'))], [['Mestia', 'Skorpo'], ['AAS', 'RAAS']]);
+  await ed.press('maps:medium');
+  await ed.press('back');
+  assert.deepEqual(steps()[1].maps, ['Mestia', 'Skorpo']);
+  await ed.press('stepedit');
+  await ed.press('maps:medium', 'Harju', 'Skorpo');
+  await ed.press('mapsdone');
+  assert.deepEqual(steps()[1].maps, ['Skorpo', 'Harju']); // what stays keeps its place, new ones follow
+});
+
+test('editor: choices on other pages of the map menu stay', async (t) => {
+  const file = { timezone: 'UTC', schedule: [{ from: '00:00', rotation: 'big' }], rotations: { big: { steps: [{ maps: ['M30', 'M02', 'Tiny'], modes: ['AAS'] }] } } };
+  const { ed, steps } = await rotationScreen(t, 'big', file, { layersJson: BIG });
+  await ed.press('step', '0');
+  await ed.press('stepedit');
+  assert.equal(ed.part('more').label, 'More maps');
+  assert.deepEqual(chosen(ed.part('maps:medium')), ['M02']);
+  await ed.press('maps:medium', 'M01', 'M02');
+  await ed.press('more');
+  assert.deepEqual(chosen(ed.part('maps:medium')), ['M30']);
+  assert.match(ed.text, /M30, M02, Tiny, M01/);
+  await ed.press('maps:medium', 'M29');
+  await ed.press('maps:small');
+  await ed.press('mapsdone');
+  assert.deepEqual(steps()[0].maps, ['M02', 'M01', 'M29']);
+});
+
+test('editor: steps move up and down and can be removed', async (t) => {
+  const { ed, steps } = await rotationScreen(t, 'evening');
+  const [first, second] = steps();
+  await ed.press('step', '0');
+  assert.deepEqual([ed.part('stepup').disabled, ed.part('stepdown').disabled], [true, false]);
+  await ed.press('stepdown');
+  assert.deepEqual(steps(), [second, first]);
+  assert.match(ed.text, /step 2/); // still the same one on the screen
+  assert.deepEqual([ed.part('stepup').disabled, ed.part('stepdown').disabled], [false, true]);
+  await ed.press('stepup');
+  assert.deepEqual(steps(), [first, second]);
+  await ed.press('steprm');
+  assert.deepEqual(steps(), [second]);
+  await ed.press('step', '0');
+  await ed.press('steprm');
+  await ed.press('back');
+  await ed.press('back');
+  assert.match(ed.text, /rotations\.evening\.steps: must be a list with at least one step/);
+});
+
+test('editor: after seed is a step without an order', async (t) => {
+  const { env, ed } = await rotationScreen(t, 'evening');
+  const afterSeed = () => draftOf(env).rotations.evening.afterSeed;
+  await ed.press('seed');
+  await ed.press('newmaps');
+  await ed.press('maps:medium', 'Kokan');
+  await ed.choose('modes', 'RAAS');
+  await ed.press('mapsdone');
+  assert.deepEqual(afterSeed(), { maps: ['Kokan'], modes: ['RAAS'] });
+  assert.match(ed.text, /After seed: Kokan · RAAS/);
+  await ed.press('seed');
+  assert.match(ed.text, /evening, after seed/);
+  assert.deepEqual([ed.part('stepup'), ed.part('stepdown')], [undefined, undefined]);
+  await ed.press('steprm');
+  assert.equal(afterSeed(), undefined);
+});
+
+test('editor: exclusions', async (t) => {
+  const { env, ed } = await rotationScreen(t, 'evening');
+  const rules = () => draftOf(env).rotations.evening.exclude;
+  await ed.press('exclusions');
+  assert.equal(ed.part('ruleadd').disabled, true);
+  await ed.choose('rulef', 'CAF');
+  assert.deepEqual(ed.part('ruleu').options.map((o) => o.label), ['Whole faction', 'CombinedArms', 'Armored']);
+  await ed.press('ruleadd');
+  assert.deepEqual(rules(), ['CAF']);
+  await ed.choose('rulef', 'All factions');
+  assert.equal(ed.part('ruleadd').disabled, true); // needs a unit
+  assert.match(ed.text, /Pick a unit/);
+  await ed.choose('ruleu', 'AirAssault');
+  await ed.press('ruleadd');
+  await ed.choose('rulef', 'RGF');
+  await ed.choose('ruleu', 'Armored');
+  await ed.press('ruleadd');
+  assert.deepEqual(rules(), ['CAF', '+AirAssault', 'RGF+Armored']);
+  await ed.choose('rulef', 'CAF');
+  assert.match(ed.text, /Already excluded/);
+  assert.equal(ed.part('ruleadd').disabled, true);
+  await ed.choose('rulerm', '+AirAssault');
+  assert.deepEqual(rules(), ['CAF', 'RGF+Armored']);
+  await ed.press('back');
+  assert.match(ed.text, /Excluded: CAF, RGF\+Armored/);
+  await ed.press('back');
+  await ed.press('back');
+  assert.match(ed.text, /evening \(2 steps, 2 exclusions\)/);
+  assert.equal(ed.part('save').disabled, false);
+});
+
+test('editor: exclusions with more than 24 factions', async (t) => {
+  const file = { timezone: 'UTC', schedule: [], rotations: { big: { steps: [{ layers: ['M01_AAS_v1'] }] } } };
+  const { env, ed } = await rotationScreen(t, 'big', file, { layersJson: BIG });
+  await ed.press('exclusions');
+  assert.equal(ed.part('rulef').options.length, 25);
+  await ed.press('more');
+  await ed.choose('rulef', 'F40');
+  await ed.press('more');
+  assert.match(ed.part('rulef').placeholder, /F40/); // chosen on the other page
+  await ed.choose('ruleu', 'Armored');
+  await ed.press('ruleadd');
+  assert.deepEqual(draftOf(env).rotations.big.exclude, ['F40+Armored']);
 });
