@@ -154,19 +154,23 @@ A JSON file says what is up for vote. A **schedule** picks a **rotation** by wee
 | `rotations.<name>.noRepeat` | Optional. A map or layer played in the last N rounds (0–50, the running round included) is not offered again. Only for steps with `maps`. |
 | `rotations.<name>.afterSeed` | Optional. A step of its own for the vote at the end of a seed round. |
 | step: `layers` | 1–6 layers, exactly these are offered. Exclusions as in `/nextvote set`: `Layer\|Team1\|Team2`. |
-| step: `maps` + `modes` | One random layer per map in one of the modes, at most six maps. If `noRepeat` leaves fewer than two maps, those not played for the longest time come back. |
+| step: `maps` + `modes` | One random layer per map in one of the modes, at most six maps. Map names as in the picker (`Al Basrah`); spaces, apostrophes and case do not matter. If `noRepeat` leaves fewer than two maps, those not played for the longest time come back. |
 
 - **Each start of a schedule entry begins with step 1.** If an entry starts during a round, the list on the server is
   replaced within a minute; during a vote, right after it.
 - **A step is done when players voted on its list** and the next round runs on one of its layers. Otherwise it stays:
   after a layer fixed by an admin, an admin's list, a vote from the low players or night file, a game server restart, or
-  if SquadJS was offline at round end.
+  if SquadJS was offline at round end, or if the step's list did not reach the server in time.
 - **After a seed round** the vote is on `afterSeed`; the next one is on the step that was waiting. Without `afterSeed`
   the step is offered right away.
 - `/nextvote set` replaces the list for one vote, then the rotation goes on.
 - **Editing the file:** changes apply within about a minute, the channel gets a confirmation. The step number stays,
   unless the time or rotation of the running entry changed. A file with errors is rejected as a whole and all errors
   are listed in the channel; the last valid version stays in force, also after a restart.
+- **A layer source is unreachable when SquadJS starts** and the file cannot be checked without it: the list on the
+  server stays for its vote, then the default list applies until the source is back. The channel is told.
+- At each new round the plugin checks that the rotation's list is still in `LayerVoting.cfg`. If you edited the file
+  meanwhile, your version becomes the new backup and the rotation's list is put back.
 - Every new list is posted in the channel.
 - **Switching it off for good:** clear `rotationPath` and restart SquadJS once *before* you remove the plugin. This
   brings the normal `LayerVoting.cfg` back. If SquadJS is just down, the last list stays on the server.

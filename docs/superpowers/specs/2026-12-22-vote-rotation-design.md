@@ -85,7 +85,7 @@ independent of `logReaderMode`. Empty or not set: no rotation, the plugin behave
 | `rotations.<name>.exclude` | Optional. `Faction`, `Faction+Unit` or `+Unit`; applies to both teams. |
 | `rotations.<name>.afterSeed` | Optional. One step in the same format as in `steps`, on offer after a seed round. |
 | step `layers` | 1–6 entries in the syntax `/nextvote` already writes: `Layer` or `Layer\|Team1\|Team2`. |
-| step `maps` + `modes` | Map names (`mapName`) and game modes (`gamemode`) as in the layer source, case-insensitive. |
+| step `maps` + `modes` | Map names (`mapName`) and game modes (`gamemode`) as in the layer source; case, spaces and apostrophes do not matter. |
 
 A step has either `layers` or `maps` with `modes`, never both.
 
@@ -202,8 +202,8 @@ The round history for `noRepeat` is kept in the state row. Rounds that SquadJS m
 - **SquadJS or the plugin stops:** the last written list and exclusions stay on the server until it runs again. To
   remove the plugin for good, first clear `rotationPath` and restart once; this restores the operator's files. The
   README says so.
-- **Layer source unreachable at start:** a stored list stays in force. Without one, the default list applies until the
-  source answers; the channel is told.
+- **Layer source unreachable at start:** a stored list stays in force for its vote. After that, or without one, the
+  default list applies until the source answers; the channel is told both times.
 
 ## To be tested on a real server before `exclude` is built
 

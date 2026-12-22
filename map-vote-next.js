@@ -16,6 +16,7 @@ const ROUND_TOLERANCE = 5 * 60e3; // matchStartTime = now - PLAYTIME jitters per
 const STALE_AFTER = 2.5 * 3600e3;
 const LOCK_FOR = 10 * 60e3; // vote lock falls off by itself if NEW_GAME is missed
 const RETRY_EVERY = 60e3;
+const LIVE_UNKNOWN = { kind: null, entries: [] }; // file written, but nobody knows whether the server read it
 const ROTATION_EVERY = 60e3; // how often the rotation looks at the clock and its file
 const RELOAD = 'AdminReloadServerConfig';
 const MAX_LAYERS = 6; // the vote shows at most 6 (VoteConfig.cfg LayerOptionsNumber 2–6)
@@ -453,12 +454,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.serverKey = this.server.options.id ?? 0;
     if (this.server.options.id == null) this.verbose(1, 'Server block has no "id", storing state under 0.');
     this.state = { backup: null, list: null };
+    this.stored = JSON.stringify(this.state); // what the database holds
     this.rotation = null; // parsed rotation file, see parseRotation(); null = none valid
     this.rotationSeen = null; // what loadRotationFile() judged last
     this.rotationError = null;
     this.rotationNews = false; // a new version was accepted, the channel does not know yet
     this.rotationTimer = null;
     this.roundKnown = false; // the running round is in state.history
+    this.recheck = true; // new start or round: see whether the rotation's list is still in the file
     this.layers = new Map();
     this.sources = [...new Set([].concat(this.options.layerSources ?? []))];
     if (this.sources.length > MAX_SOURCES) {
@@ -844,11 +847,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
   async loadState() {
     const row = await this.db(() => this.model.findByPk(this.serverKey));
     if (row?.data) this.state = { backup: null, list: null, ...JSON.parse(row.data) };
+    this.stored = JSON.stringify(this.state);
   }
 
   async save() {
     const data = JSON.stringify(this.state);
     await this.db(() => this.model.upsert({ server: this.serverKey, data }));
+    this.stored = data;
   }
 
   async saveSafe() {
@@ -1050,7 +1055,6 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (active && list.roundEndedAt) return; // vote running: wait for NEW_GAME
     if (this.locked() && !force && !list?.done) return;
 
-    const saved = Object.fromEntries(FILES.map(({ key }) => [key, this.state[key]]));
     const reads = [];
     for (const f of this.files()) {
       const current = await this.readFile(f);
@@ -1058,14 +1062,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
       if (current && !isMarked(current)) this.takeBackup(f, current);
       reads.push({ f, current });
     }
-    if (FILES.some(({ key }) => this.state[key] !== saved[key])) {
-      try {
-        await this.save(); // a new backup must be safe before its file is overwritten
-      } catch (err) {
-        Object.assign(this.state, saved); // so the next pass sees the change again
-        throw err;
-      }
-    }
+    // A backup must be safe before its file is overwritten, also one whose saving failed earlier.
+    const stored = JSON.parse(this.stored);
+    if (FILES.some(({ key }) => !sameJson(this.state[key] ?? null, stored[key] ?? null))) await this.save();
 
     if (target && !this.state.backup) {
       const { f, current } = reads.find((read) => !read.f.optional);
@@ -1082,6 +1081,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       }
       if (current?.equals(wanted)) continue;
       const previous = current && !this.looksTruncated(f, current) ? current : this.backupBuf(f);
+      if (rotation) rotation.live = LIVE_UNKNOWN; // until the reload went through
       try {
         await this.writeFile(f, wanted);
       } catch (err) {
@@ -1100,6 +1100,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (unbacked.length) throw new Error(`no backup, ${unbacked.join(' and ')} stays as it is`);
     if (active) list.applied = true;
     else this.state.list = null;
+    this.recheck = false;
     await this.saveSafe();
   }
 
@@ -1190,7 +1191,6 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Follows the clock and the file. Runs every minute and after each round change, always in the queue.
   async rotationTick() {
     if (!this.options.rotationPath || !this.loaded || this.locked()) return; // vote running: nothing changes
-    const before = JSON.stringify(this.state);
     try {
       // not awaited: a dead source must not hold up the queue, the next tick sees the result
       this.ensureLayers().catch((err) => this.verbose(1, `Loading layers failed: ${err.message}`));
@@ -1206,7 +1206,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     } catch (err) {
       this.verbose(1, `Rotation failed: ${err.message}`);
     }
-    if (JSON.stringify(this.state) !== before) await this.saveSafe();
+    if (JSON.stringify(this.state) !== this.stored) await this.saveSafe();
   }
 
   // Keeps this.rotation up to date with the file; an invalid file leaves the last valid version in force.
@@ -1237,10 +1237,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
         this.rotation
           ? 'The last valid version stays in force.'
           : waiting
-          ? 'Nothing changes until the source is back.'
+          ? this.target() && 'The list on the server stays for its vote, then the default list applies until the source is back.'
           : 'There is no valid version, the default list applies.'
       ];
-      const report = lines.join('\n');
+      const report = lines.filter(Boolean).join('\n');
       if (report !== this.rotationError) {
         this.rotationError = report;
         await this.notify(report);
@@ -1326,16 +1326,23 @@ export default class MapVoteNext extends DiscordBasePlugin {
     else if (this.inSeedRound()) renew(rotation.afterSeed, 'seedKey', 'seedDraw');
   }
 
+  rotationDue() {
+    const target = this.target();
+    return !sameJson(this.state.rotation.live, target) || Boolean(target && this.recheck);
+  }
+
   // Puts the list on the server and announces it once it is there.
   async applyRotation() {
     if (this.adminListActive()) return; // its vote comes first
     const r = this.state.rotation;
     const target = this.target();
-    if (!sameJson(r.live, target) && !this.retryTimer) await this.runSync();
+    if (this.rotationDue() && !this.retryTimer) await this.runSync();
     if (!sameJson(r.live, target)) return;
-    const posted = target && JSON.stringify(target);
+    const paused = !target && !this.rotationSeen.ready;
+    const posted = paused ? 'paused' : target && JSON.stringify(target);
     if (r.posted === posted) return;
     r.posted = posted;
+    if (paused) await this.notify('⚠️ The rotation pauses, the default list applies until the layer source is back.');
     if (target) await this.notify([`🗳️ Next vote (${this.rotationLabel(target.kind)}):`, ...numbered(target.entries)].join('\n'));
   }
 
@@ -1344,8 +1351,9 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const r = this.options.rotationPath ? this.state.rotation : null;
     if (!r) return;
     const admin = this.adminListActive();
-    r.ended ??= { kind: admin ? null : r.live?.kind ?? null, at: Date.now() };
-    if (!admin && !sameJson(r.live, this.target())) {
+    // a list that is not the current one does not count: the current one was not up for vote
+    r.ended ??= { kind: !admin && sameJson(r.live, this.target()) ? r.live?.kind ?? null : null, at: Date.now() };
+    if (!admin && this.rotationDue()) {
       this.stopRetry(); // too late for this vote; the next round tries again
       this.failing = false;
     }
@@ -1354,6 +1362,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async rotationNewGame(data) {
     if (!this.options.rotationPath || !this.state.rotation) return;
+    this.recheck = true;
     try {
       const layer = data?.layerClassname ?? (await this.currentLayerId());
       if (!layer) return; // rotationTick() catches up

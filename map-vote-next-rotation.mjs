@@ -57,15 +57,13 @@ export function parseRotation(text, { index, validateEntries }) {
     for (const key of Object.keys(object)) if (!keys.includes(key)) fail(path, `unknown key "${key}"`);
   };
   const pickable = [...index.values()].filter((layer) => layer.pickable);
-  // Spelling of the index for each name (case-insensitive), without duplicates.
+  // Spelling of the index for each name, without duplicates. "AlBasrah" as in the layer IDs also finds "Al Basrah".
+  const plain = (name) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
   const canonical = (path, what, names, known) => {
-    const found = new Set();
-    for (const name of names) {
-      const hit = known.find((k) => k.toLowerCase() === name.trim().toLowerCase());
-      if (hit === undefined) fail(path, `unknown ${what} "${name}"`);
-      else found.add(hit);
-    }
-    return [...found];
+    const hits = names.map((name) => known.find((k) => plain(k) === plain(name)));
+    const unknown = names.filter((_, i) => hits[i] === undefined);
+    if (unknown.length) fail(path, `unknown ${what} ${quoteList(unknown)} (known: ${quoteList(known) || 'none'})`);
+    return [...new Set(hits.filter((hit) => hit !== undefined))];
   };
   const maps = [...new Set(pickable.map((layer) => layer.mapName))];
   const modes = [...new Set(pickable.map((layer) => layer.gamemode).filter(Boolean))];

@@ -328,7 +328,7 @@ test('plugin contract', () => {
 const T0 = Date.now() - 20 * 60e3;
 const ORIGINAL = 'Gorodok_RAAS_v1\r\nAlBasrah_AAS_v1\r\n';
 
-async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, filePath, rconFails = 0, dbFailNext = 0, findFails = 0, layersJson = LAYERS, fetch: fetchFn, extra = {}, mode = 'tail', serverId = 1, sftp = {}, rotation, matchStart = T0, currentMap = 'Current level is Narva, layer is Narva_RAAS_v1' } = {}) {
+async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = false, filePath, rconFails = 0, dbFailNext = 0, dbFailMsg = 'SQLITE_BUSY: database is locked', findFails = 0, layersJson = LAYERS, fetch: fetchFn, extra = {}, mode = 'tail', serverId = 1, sftp = {}, rotation, matchStart = T0, currentMap = 'Current level is Narva, layer is Narva_RAAS_v1' } = {}) {
   filePath ??= path.join(fs.mkdtempSync(path.join(TMP, 'srv-')), 'LayerVoting.cfg');
   const store = { sftp: sftpStub.files, ftp: ftpStub.files }[mode]; // remote file systems; tail = local disk
   if (file !== null) (store ? store.set(filePath, Buffer.from(file)) : fs.writeFileSync(filePath, file)); // file: null → no file
@@ -364,7 +364,7 @@ async function makeEnv({ file = ORIGINAL, state, ready = true, fetchFails = fals
   const db = {
     failNext: dbFailNext,
     findFails,
-    failMsg: 'SQLITE_BUSY: database is locked',
+    failMsg: dbFailMsg,
     define: (name, attrs, opts) => ((db.defined = { name, attrs, opts }), {
       sync: async () => {},
       findByPk: async (id) => {
@@ -1650,4 +1650,144 @@ test('status and reset know the rotation', async (t) => {
   setRotation(env, '{');
   await tick(env);
   assert.match(await status(), /Rotation file rejected, the last valid version is in use/);
+});
+
+// ---- rotation: review 2026-12-22 ----
+
+const DISK_FULL = { dbFailNext: Infinity, dbFailMsg: 'disk full' }; // not a "busy" error, so no inner retries
+const retrySync = (env) => env.plugin.enqueue(() => env.plugin.runSync());
+
+test('rotation: a step whose list did not reach the server is not skipped, even with an older list live', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  env.rcon.failNext = 1; // the reload for step 2 fails, the server keeps voting on step 1
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.equal(stepOf(env), 1);
+  assert.equal(env.row().rotation.live.kind, null); // file and server differ: nobody knows what is up for vote
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Mestia_AAS_v1');
+  assert.equal(stepOf(env), 1);
+  assert.deepEqual(env.row().rotation.live.entries, ['Harju_RAAS_v1']);
+});
+
+test('rotation: a failed write leaves the old list live, its vote does not count for the new step', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { mode: 'sftp' });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  sftpStub.faults.shortPut = 1;
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1')); // put back
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Mestia_AAS_v1');
+  assert.equal(stepOf(env), 1);
+  assert.equal(env.file(), listFile('Harju_RAAS_v1'));
+});
+
+test('rotation: the first list waits until the backup is in the database', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, DISK_FULL);
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  env.db.failNext = 0;
+  assert.equal(await retrySync(env), true);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.equal(backupText(env), ORIGINAL);
+});
+
+test('rotation: an edit whose backup failed in /nextvote set is not overwritten later', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const edited = 'Skorpo_RAAS_v1\n';
+  fs.writeFileSync(env.filePath, edited);
+  Object.assign(env.db, { failNext: Infinity, failMsg: 'disk full' });
+  assert.match(last(await setVia(env, ['Harju_AAS_v1'])), /Saving failed/);
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.equal(env.file(), edited);
+  env.db.failNext = 0;
+  assert.equal(await retrySync(env), true);
+  assert.equal(backupText(env), edited);
+});
+
+test('the default list comes back after a vote even while the database is down', async (t) => {
+  const env = await makeEnv();
+  t.after(() => env.plugin.unmount());
+  await setVia(env, ['Gorodok_RAAS_v1']);
+  Object.assign(env.db, { failNext: Infinity, failMsg: 'disk full' });
+  await env.plugin.onRoundEnded();
+  await env.plugin.onNewGame();
+  assert.equal(env.file(), ORIGINAL);
+});
+
+test('rotation: a replaced LayerVoting.cfg is noticed at start and at each new round', async (t) => {
+  clock(t, EVE);
+  const first = await rotEnv(EVE);
+  const state = first.row();
+  await first.plugin.unmount();
+  const foreign = 'Skorpo_RAAS_v1\n';
+  const list = renderList(['Kokan_AAS_v1', 'Mestia_AAS_v1'], Buffer.from(foreign)).toString();
+  const env = await rotEnv(EVE, { filePath: first.filePath, file: foreign, state });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), list);
+  assert.equal(backupText(env), foreign);
+  fs.writeFileSync(env.filePath, foreign);
+  const reloads = env.rcon.calls.length;
+  await newGame(env, 'Skorpo_RAAS_v1'); // the step stays, so its list does not change
+  assert.equal(env.file(), list);
+  assert.equal(env.rcon.calls.length, reloads + 1);
+  await newGame(env, 'Narva_RAAS_v1'); // all in order: no reload
+  assert.equal(env.rcon.calls.length, reloads + 1);
+});
+
+test('rotation: with the layer source down, falling back to the default list is announced', async (t) => {
+  clock(t, '2026-12-22T12:00:00Z');
+  const first = await rotEnv('2026-12-22T12:00:00Z');
+  const state = first.row();
+  await first.plugin.unmount();
+  const env = await rotEnv('2026-12-22T12:00:00Z', { filePath: first.filePath, file: first.file(), state, fetchFails: true });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), listFile('Narva_RAAS_v1'));
+  assert.ok(env.channel.sent.some((m) => /cannot be checked[\s\S]*stays for its vote, then the default list applies/.test(m)));
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Narva_RAAS_v1');
+  assert.equal(env.file(), ORIGINAL);
+  assert.match(env.channel.sent.at(-1), /rotation pauses[\s\S]*default list applies until the layer source is back/);
+  const n = env.channel.sent.length;
+  await tick(env);
+  assert.equal(env.channel.sent.length, n);
+});
+
+test('rotation: a round without news is stored too', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Skorpo_RAAS_v1');
+  assert.equal(env.row().rotation.ended, null);
+  assert.equal(env.row().history[0].layer, 'Skorpo_RAAS_v1');
+});
+
+test('parseRotation: map names work without spaces and apostrophes, unknown ones list the known', () => {
+  const index = buildLayerIndex([[{ rawName: 'AlBasrah_AAS_v1', mapName: 'Al Basrah', gamemode: 'AAS' }, { rawName: 'FoolsRoad_AAS_v1', mapName: "Fool's Road", gamemode: 'AAS' }]]);
+  const steps = (maps) => parseRotation(JSON.stringify({ timezone: 'UTC', schedule: [], rotations: { x: { steps: [{ maps, modes: ['AAS'] }] } } }), { index, validateEntries });
+  assert.deepEqual(steps(['AlBasrah', 'foolsroad']).config.rotations.get('x').steps[0].maps, ['Al Basrah', "Fool's Road"]);
+  assert.deepEqual(steps(['Nope', 'Nada']).errors, ['rotations.x.steps[0].maps: unknown map "Nope", "Nada" (known: "Al Basrah", "Fool\'s Road")']);
+});
+
+test('rotation: a pause whose reload failed is reloaded later', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  setRotation(env, rotationFile({ schedule: [{ from: '00:00', rotation: null }] }));
+  env.rcon.failNext = 1;
+  await tick(env);
+  assert.equal(env.file(), ORIGINAL); // written, but the server still has the old list
+  const reloads = env.rcon.calls.length;
+  assert.equal(await retrySync(env), true);
+  assert.equal(env.rcon.calls.length, reloads + 1);
+  assert.equal(env.row().rotation.live, null);
 });
