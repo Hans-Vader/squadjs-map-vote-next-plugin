@@ -1,4 +1,4 @@
-// Rotation file of MapVoteNext: parse, schedule, draw. No I/O.
+// Rotation file of MapVoteNext: parse, write, schedule, draw. No I/O.
 // Ends in .mjs on purpose: SquadJS imports every *.js in plugins/ as a plugin.
 
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
@@ -8,6 +8,23 @@ export const HISTORY_MAX = 50; // rounds kept for noRepeat
 const isObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const isStringList = (x) => Array.isArray(x) && x.length > 0 && x.every((s) => typeof s === 'string');
 const quoteList = (names) => names.map((n) => `"${n}"`).join(', ');
+
+// Errors that may go away once a layer source that is down comes back.
+export const MAYBE_MISSING = /unknown (layer|map|mode|faction|unit)\b|has no layer in |is not available on team |is not a unit of /;
+
+// The names a file can use: maps, modes, faction → its units on any layer.
+export function layerNames(index) {
+  const pickable = [...index.values()].filter((layer) => layer.pickable);
+  const units = new Map();
+  for (const layer of index.values()) {
+    for (const [faction, own] of Object.entries(layer.units)) units.set(faction, [...new Set([...(units.get(faction) ?? []), ...own])]);
+  }
+  return {
+    maps: [...new Set(pickable.map((layer) => layer.mapName))],
+    modes: [...new Set(pickable.map((layer) => layer.gamemode).filter(Boolean))],
+    units
+  };
+}
 
 // 'mon-fri, sun' → [1, 2, 3, 4, 5, 0]; undefined = every day; null = invalid.
 function parseDays(text) {
@@ -65,13 +82,7 @@ export function parseRotation(text, { index, validateEntries }) {
     if (unknown.length) fail(path, `unknown ${what} ${quoteList(unknown)} (known: ${quoteList(known) || 'none'})`);
     return [...new Set(hits.filter((hit) => hit !== undefined))];
   };
-  const maps = [...new Set(pickable.map((layer) => layer.mapName))];
-  const modes = [...new Set(pickable.map((layer) => layer.gamemode).filter(Boolean))];
-
-  const units = new Map(); // faction → its units on any layer
-  for (const layer of index.values()) {
-    for (const [faction, own] of Object.entries(layer.units)) units.set(faction, [...new Set([...(units.get(faction) ?? []), ...own])]);
-  }
+  const { maps, modes, units } = layerNames(index);
   // Faction, Faction+Unit or +Unit, as Squad's ExcludedFactions.cfg wants it
   const parseRule = (path, rule) => {
     const [f, u, extra] = rule.split('+').map((part) => part.trim());
@@ -162,6 +173,51 @@ export function parseRotation(text, { index, validateEntries }) {
     schedule.push({ days, from: entry.from, minutes: Number(time[1]) * 60 + Number(time[2]), rotation: entry.rotation });
   }
   return done({ timezone: file.timezone, schedule, rotations });
+}
+
+const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0]; // Monday first
+
+// [1, 2, 3, 4, 5] → 'mon-fri', [6, 0] → 'sat,sun'
+function daysText(days) {
+  const runs = [];
+  for (const [i, day] of WEEKDAYS.entries()) {
+    if (!days.includes(day)) continue;
+    if (i > 0 && days.includes(WEEKDAYS[i - 1])) runs.at(-1).push(DAYS[day]);
+    else runs.push([DAYS[day]]);
+  }
+  return runs.map((run) => (run.length > 2 ? `${run[0]}-${run.at(-1)}` : run.join(','))).join(',');
+}
+
+// In words, for Discord: 'mon-fri 10:00 → day', 'Narva_RAAS_v1, Harju_RAAS_v1', 'Mestia, Kokan · AAS, RAAS'
+export const entryText = ({ days, from, rotation }) => `${days.length === 7 ? 'daily' : daysText(days)} ${from} → ${rotation ?? 'pause'}`;
+export const stepText = (step) => (step.layers ? step.layers.join(', ') : `${step.maps.join(', ')} · ${step.modes.join(', ')}`);
+
+// JSON on one line, with the spaces a person would put.
+function inline(x) {
+  if (Array.isArray(x)) return `[${x.map(inline).join(', ')}]`;
+  if (isObject(x)) return `{ ${Object.entries(x).map(([key, value]) => `${JSON.stringify(key)}: ${inline(value)}`).join(', ')} }`;
+  return JSON.stringify(x);
+}
+
+// The file for a config of parseRotation(), in the style of the README: one line per schedule entry and step.
+export function renderRotation({ timezone, schedule, rotations }) {
+  const block = (open, lines, close, pad) => (lines.length ? `${open}\n${lines.map((line) => `${pad}  ${line}`).join(',\n')}\n${pad}${close}` : open + close);
+  const entries = schedule.map(({ days, from, rotation }) => inline({ ...(days.length < 7 && { days: daysText(days) }), from, rotation }));
+  const rules = ({ exclude, noRepeat, afterSeed, steps }) => {
+    const repeat = Object.entries(noRepeat).filter(([, rounds]) => rounds);
+    return [
+      ...(exclude.length ? [`"exclude": ${inline(exclude)}`] : []),
+      ...(repeat.length ? [`"noRepeat": ${inline(Object.fromEntries(repeat))}`] : []),
+      ...(afterSeed ? [`"afterSeed": ${inline(afterSeed)}`] : []),
+      `"steps": ${block('[', steps.map(inline), ']', '      ')}`
+    ];
+  };
+  const lines = [
+    `"timezone": ${inline(timezone)}`,
+    `"schedule": ${block('[', entries, ']', '  ')}`,
+    `"rotations": ${block('{', [...rotations].map(([name, rotation]) => `${inline(name)}: ${block('{', rules(rotation), '}', '    ')}`), '}', '  ')}`
+  ];
+  return `${block('{', lines, '}', '')}\n`;
 }
 
 const WEEK = 7 * 1440;

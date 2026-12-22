@@ -5,8 +5,21 @@ import Sequelize from 'sequelize';
 import { Events, MessageFlags } from 'discord.js';
 
 import DiscordBasePlugin from './discord-base-plugin.js';
-import { activeEntry, drawStep, hitsRepeat, HISTORY_MAX, parseRotation } from './map-vote-next-rotation.mjs';
-import { clipLines, listView, newDraft, pickerStep, pickerView, unitsFor } from './map-vote-next-screens.mjs';
+import { activeEntry, drawStep, entryText, hitsRepeat, HISTORY_MAX, MAYBE_MISSING, parseRotation } from './map-vote-next-rotation.mjs';
+import {
+  clipLines,
+  continueEditor,
+  editorClick,
+  editorView,
+  isChanged,
+  listView,
+  newDraft,
+  newEditor,
+  oneLine,
+  pickerStep,
+  pickerView,
+  unitsFor
+} from './map-vote-next-screens.mjs';
 
 const { DataTypes } = Sequelize;
 
@@ -26,7 +39,10 @@ const DRAFT_TTL = 10 * 60e3; // a picker draft dies 10 minutes after the last cl
 const SET_TEXT = 'Set.';
 const EXPIRED_TEXT = 'This picker expired, run /nextvote set again.';
 const BUSY_TEXT = 'Still working…';
-const NOT_ALLOWED_TEXT = '⛔ You are not allowed to use /nextvote.';
+const notAllowed = (command) => `⛔ You are not allowed to use ${command}.`;
+const EDITOR_TTL = 60 * 60e3; // a draft of the rotation file dies 60 minutes after the last click
+const EDITOR_EXPIRED_TEXT = 'This editor expired, run /rotation edit again.';
+const CANNOT_CHECK_TEXT = 'A layer source is unreachable, the file cannot be checked. Try again in a few minutes.';
 const MAX_SOURCES = 10;
 const MAX_SOURCE_BYTES = 32 * 1024 * 1024; // the default layers.json is ~7 MB
 const SOURCE_RETRY = 60e3;
@@ -34,8 +50,8 @@ const SOURCE_DOWN_TEXT = '⚠️ Layer source unreachable, nothing set. Please t
 const DB_BUSY = /SQLITE_BUSY|database is locked|lock wait timeout|deadlock/i;
 const LOCKED_TEXT =
   '⏳ Vote in progress: `/nextvote set` is locked until the next round starts. `/nextvote reset` still works.';
-const NOT_LOADED_TEXT =
-  '⚠️ Could not load the state from the database. `/nextvote set` and `reset` are locked until it works (retrying every 60 s).';
+const NOT_LOADED = '⚠️ Could not load the state from the database.';
+const NOT_LOADED_TEXT = `${NOT_LOADED} \`/nextvote set\` and \`reset\` are locked until it works (retrying every 60 s).`;
 const FIXED_WARNING =
   '⚠️ An admin has fixed the next layer (AdminSetNextLayer). The vote may not happen.';
 
@@ -237,13 +253,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
       },
       channelID: {
         required: true,
-        description: 'Discord channel for /nextvote and notifications.',
+        description: 'Discord channel for /nextvote, /rotation and notifications.',
         default: '',
         example: '667741905228136459'
       },
       adminRoleIDs: {
         required: true,
-        description: 'Discord roles allowed to use /nextvote.',
+        description: 'Discord roles allowed to use /nextvote and /rotation.',
         default: [],
         example: ['667741905228136459']
       },
@@ -302,6 +318,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.sourceIndexes = new Map(); // url → buildLayerIndex of that source; missing = not loaded yet
     this.layersLoading = null;
     this.drafts = new Map(); // userId → picker draft, in memory only
+    this.editors = new Map(); // userId → draft of the rotation file, in memory only
     this.queue = Promise.resolve();
     this.lockedUntil = 0;
     this.retryTimer = null;
@@ -322,7 +339,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     await this.loadLayers().catch((err) => this.verbose(1, `Loading layers failed: ${err.message}`));
     const client = this.options.discordClient;
     const register = () =>
-      this.registerCommand().catch((err) => this.verbose(1, `Registering /nextvote failed: ${err.message}`));
+      this.registerCommand().catch((err) => this.verbose(1, `Registering the commands failed: ${err.message}`));
     if (client.isReady()) await register();
     else client.once(Events.ClientReady, register);
   }
@@ -396,18 +413,32 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   async registerCommand() {
     if (!this.channel) throw new Error(`channel ${this.options.channelID} not found`);
-    await this.options.discordClient.application.commands.create(
-      {
-        name: 'nextvote',
-        description: 'Layers for the next map vote',
-        options: [
-          { type: 1, name: 'set', description: 'Pick the layers for the next vote' },
-          { type: 1, name: 'status', description: 'Show the current state' },
-          { type: 1, name: 'reset', description: 'Discard the admin list, restore the default list' }
-        ]
-      },
-      this.channel.guildId
-    );
+    const nextvote = {
+      name: 'nextvote',
+      description: 'Layers for the next map vote',
+      options: [
+        { type: 1, name: 'set', description: 'Pick the layers for the next vote' },
+        { type: 1, name: 'status', description: 'Show the current state' },
+        { type: 1, name: 'reset', description: 'Discard the admin list, restore the default list' }
+      ]
+    };
+    const rotation = {
+      name: 'rotation',
+      description: 'What is up for vote, by weekday, time and round',
+      options: [
+        { type: 1, name: 'edit', description: 'Edit the rotation' },
+        { type: 1, name: 'download', description: 'Get the rotation file' },
+        {
+          type: 1,
+          name: 'upload',
+          description: 'Replace the rotation file, shows the changes first',
+          options: [{ type: 11, name: 'file', description: 'The new rotation.json', required: true }]
+        }
+      ]
+    };
+    for (const command of this.options.rotationPath ? [nextvote, rotation] : [nextvote]) {
+      await this.options.discordClient.application.commands.create(command, this.channel.guildId);
+    }
   }
 
   isAdmin(member) {
@@ -422,11 +453,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
       if (interaction.channelId !== this.options.channelID) return;
       if (typeof interaction.customId === 'string') {
         if (interaction.customId.startsWith('mvn:')) await this.onPickerClick(interaction);
+        else if (interaction.customId.startsWith('mvr:')) await this.onEditorClick(interaction);
         return;
       }
-      if (interaction.commandName !== 'nextvote' || !interaction.isChatInputCommand()) return;
+      if (!['nextvote', 'rotation'].includes(interaction.commandName) || !interaction.isChatInputCommand()) return;
+      if (interaction.commandName === 'rotation') return await this.onRotationCommand(interaction);
       if (!this.isAdmin(interaction.member)) {
-        await interaction.reply({ content: NOT_ALLOWED_TEXT, flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: notAllowed('/nextvote'), flags: MessageFlags.Ephemeral });
         return;
       }
       const sub = interaction.options.getSubcommand();
@@ -438,7 +471,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       else if (sub === 'status') await this.cmdStatus(interaction);
       else if (sub === 'reset') await this.cmdReset(interaction);
     } catch (err) {
-      this.verbose(1, `/nextvote failed: ${err.message}`);
+      this.verbose(1, `Discord command failed: ${err.message}`);
     }
   }
 
@@ -464,7 +497,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Button and select clicks on a picker message: custom ID `mvn:<token>:<action>[:<arg>]`.
   async onPickerClick(interaction) {
     const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
-    if (!this.isAdmin(interaction.member)) return ephemeral(NOT_ALLOWED_TEXT);
+    if (!this.isAdmin(interaction.member)) return ephemeral(notAllowed('/nextvote'));
     const [, token, action] = interaction.customId.split(':');
     const draft = this.drafts.get(interaction.user.id);
     if (!draft || draft.token !== token || Date.now() - draft.touchedAt > DRAFT_TTL) return ephemeral(EXPIRED_TEXT);
@@ -608,6 +641,115 @@ export default class MapVoteNext extends DiscordBasePlugin {
     await interaction.editReply('Reset.');
     const name = interaction.member?.displayName ?? interaction.user.username;
     await this.notify(`↩️ ${name} reset the admin list. ${this.fallback().active}`);
+  }
+
+  // ---- rotation editor ----
+
+  async onRotationCommand(interaction) {
+    const refusal = !this.isAdmin(interaction.member)
+      ? notAllowed('/rotation')
+      : !this.options.rotationPath
+      ? 'No rotation here: the option rotationPath is empty.' // the command comes from another instance with the same bot
+      : this.loaded
+      ? null
+      : `${NOT_LOADED} /rotation is locked until it works (retrying every 60 s).`;
+    if (refusal) {
+      await interaction.reply({ content: refusal, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    if (interaction.options.getSubcommand() === 'edit') await this.openEditor(interaction);
+  }
+
+  // The rotation file as it is on the disk: Buffer, null = missing, Error = cannot be read.
+  readRotationFile() {
+    return fs.promises.readFile(this.options.rotationPath).catch((err) => (err.code === 'ENOENT' ? null : err));
+  }
+
+  // unsure: the file may be fine, but a layer source it needs is missing. disk: see readRotationFile().
+  checkRotation(disk) {
+    if (disk === null) return { config: null, errors: ['the file is missing'], unsure: false };
+    if (disk instanceof Error) return { config: null, errors: [`cannot read the file: ${disk.message}`], unsure: false };
+    const { config, errors } = parseRotation(disk.toString(), { index: this.layers, validateEntries });
+    const unsure = !config && this.sourceIndexes.size < this.sources.length && errors.every((e) => MAYBE_MISSING.test(e));
+    return { config, errors, unsure };
+  }
+
+  // What a new draft starts from, see newEditor(); { refused: text } if there is nothing safe to start from.
+  async editorStart() {
+    await this.ensureLayers();
+    if (this.layers.size === 0) return { refused: SOURCE_DOWN_TEXT };
+    await this.enqueue(() => this.rotationTick()); // a hand edit made just now comes into force first
+    const disk = await this.readRotationFile();
+    const file = this.checkRotation(disk);
+    if (file.config) return { config: file.config, disk };
+    const last = this.checkRotation(this.state.rotation?.raw ?? null); // the last valid version
+    if (file.unsure || last.unsure) return { refused: CANNOT_CHECK_TEXT }; // never call a file broken that may be fine
+    if (last.config) {
+      const banner = disk === null ? 'The file is missing. Saving creates it again.' : 'The file on the disk has errors and is not in use. Saving replaces it.';
+      return { config: last.config, disk, mustSave: true, banner };
+    }
+    if (disk === null) {
+      const config = { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, schedule: [], rotations: new Map() };
+      return { config, disk, mustSave: true, banner: 'There is no file yet. Saving creates it.' };
+    }
+    const help = 'Get it with `/rotation download`, correct it and send it back with `/rotation upload`.';
+    return { refused: clipLines(['❌ The rotation file has errors, and there is no valid version:', ...file.errors.map((e) => `• ${oneLine(e)}`)], 1800) + `\n${help}` };
+  }
+
+  // What the screens need to know besides the draft.
+  editorContext() {
+    return { check: (text) => this.checkRotation(text), now: this.runningEntry(), sourceMissing: this.sourceIndexes.size < this.sources.length };
+  }
+
+  // The schedule entry in force, in the words of the editor.
+  runningEntry() {
+    const r = this.state.rotation;
+    const active = this.rotation && activeEntry(this.rotation, Date.now());
+    if (!active || active.key !== r.entry) return null;
+    const [date, from] = active.key.split(' ');
+    const day = new Date(date).getUTCDay();
+    const entry = this.rotation.schedule.find((e) => e.from === from && e.days.includes(day));
+    return { text: entryText(entry), step: r.draw ? `step ${r.step + 1}/${r.steps}` : '' };
+  }
+
+  async openEditor(interaction) {
+    const user = interaction.user.id;
+    let draft = this.editors.get(user);
+    if (draft?.busy) return interaction.editReply(BUSY_TEXT);
+    const open = draft && Date.now() - draft.touchedAt <= EDITOR_TTL && (isChanged(draft) || draft.screen !== 'overview');
+    if (open) {
+      continueEditor(draft);
+    } else {
+      this.editors.delete(user);
+      const { refused, ...start } = await this.editorStart();
+      if (refused) return interaction.editReply(refused);
+      draft = newEditor(start);
+      this.editors.set(user, draft);
+    }
+    draft.touchedAt = Date.now();
+    await interaction.editReply(editorView(draft, this.editorContext()));
+  }
+
+  // Buttons, menus and input windows of the editor: custom ID `mvr:<token>:<rev>:<action>[:<arg>]`.
+  async onEditorClick(interaction) {
+    const user = interaction.user.id;
+    const ephemeral = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+    if (!this.isAdmin(interaction.member)) return ephemeral(notAllowed('/rotation'));
+    const [, token, rev, action, ...arg] = interaction.customId.split(':');
+    const draft = this.editors.get(user);
+    if (!draft || draft.token !== token || Date.now() - draft.touchedAt > EDITOR_TTL) return ephemeral(EDITOR_EXPIRED_TEXT);
+    if (draft.busy) return ephemeral(BUSY_TEXT);
+    draft.touchedAt = Date.now();
+    const ctx = this.editorContext();
+    // a click from an outdated screen does nothing but show the current one
+    const result = Number(rev) === draft.rev && editorClick(draft, action, arg.join(':'), interaction.fields ?? interaction.values ?? [], ctx);
+    if (result?.modal) return interaction.showModal(result.modal);
+    if (result?.close) {
+      this.editors.delete(user);
+      return interaction.update({ content: result.close, components: [], attachments: [] });
+    }
+    await interaction.update(editorView(draft, ctx));
   }
 
   // ---- queue, database, messages ----

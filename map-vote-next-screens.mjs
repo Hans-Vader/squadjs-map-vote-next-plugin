@@ -3,6 +3,8 @@
 // Ends in .mjs on purpose: SquadJS imports every *.js in plugins/ as a plugin.
 import { randomUUID } from 'node:crypto';
 
+import { entryText, renderRotation } from './map-vote-next-rotation.mjs';
+
 const NONE = '__none';
 const ALL = '__all';
 const WHOLE = '__whole';
@@ -259,4 +261,132 @@ export function pickerStep(draft, action, value) {
 export function pickerView(draft, index) {
   const views = { list: listView, remove: removeView, confirm: confirmRemoveView, layer: (d) => layerView(d, index), exclude: (d) => excludeView(d, index) };
   return views[draft.view](draft);
+}
+
+// ---- rotation editor: draft ----
+
+// `config` has the shape of parseRotation(), so the file's own rules can check it after every change.
+// `disk` is the file as it was read, to notice at Save that someone else changed it; `opened` is the file as text,
+// null = there is no valid one, so saving makes sense without a change.
+export function newEditor({ config, disk, opened = renderRotation(config), mustSave = false, banner = '' }) {
+  return {
+    token: randomUUID().slice(0, 8),
+    rev: 0, // counts the clicks that were taken; part of the custom IDs, so an outdated screen cannot do anything
+    get base() {
+      return `mvr:${this.token}:${this.rev}`;
+    },
+    config: structuredClone(config),
+    disk,
+    opened,
+    mustSave,
+    banner, // first line of the overview
+    notice: '', // shown once
+    screen: 'overview',
+    openedAt: Date.now(),
+    touchedAt: Date.now(),
+    busy: false
+  };
+}
+
+export const editorText = (d) => renderRotation(d.config);
+export const isChanged = (d) => editorText(d) !== d.opened;
+
+// After /rotation edit was run again: the draft goes on in the new message, the older one expires.
+export function continueEditor(d) {
+  d.token = randomUUID().slice(0, 8);
+  d.notice = `Your draft from <t:${Math.floor(d.openedAt / 1000)}:t>. Cancel starts over from the file.`;
+}
+
+// ---- rotation editor: screens ----
+
+const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+// Text from the file, safe for one line of a message.
+export const oneLine = (text, max = 300) => {
+  const line = String(text).replace(/[\s`]+/g, ' ').trim() || '(no name)';
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+};
+
+// An input window; it must be the first answer to a click. fields: [{ key, label, value, … }]
+const ask = (d, action, title, fields) => ({
+  modal: {
+    title,
+    custom_id: id(d, action),
+    components: fields.map(({ key, value, ...rest }) => row({ type: 4, style: 1, custom_id: key, ...(value && { value }), ...rest }))
+  }
+});
+
+// Takes a change over only if the file's rules accept it, otherwise says why. path: start of the errors that count.
+function tryChange(d, ctx, path, change) {
+  const config = structuredClone(d.config);
+  change(config);
+  const errors = ctx.check(renderRotation(config)).errors.filter((e) => e.startsWith(path));
+  if (errors.length) d.notice = errors.map((e) => `❌ ${oneLine(e)}`).join('\n');
+  else d.config = config;
+}
+
+// Each screen: `view` returns { lines, rows, foot }, foot = lines that must not be cut off; `on` holds what its buttons
+// and menus do. They change the draft, or return { modal }, { close: last message } or { run: name of a plugin action }.
+const SCREENS = {
+  overview: {
+    view(d, ctx) {
+      const { schedule, rotations, timezone } = d.config;
+      const { errors } = ctx.check(editorText(d));
+      const changed = isChanged(d);
+      const lines = [];
+      if (d.banner) lines.push(d.banner);
+      lines.push(`**Rotation – draft${changed ? ' (unsaved changes)' : ''}** · time zone ${oneLine(timezone)}`);
+      if (ctx.sourceMissing) lines.push('⚠️ A layer source is unreachable, its layers cannot be picked right now.');
+      lines.push('**Schedule**', ...(schedule.length ? [] : ['No entries: the default list always applies.']));
+      for (const entry of schedule) {
+        const text = entryText(entry);
+        const now = text === ctx.now?.text ? `  ◀ now${ctx.now.step && `, ${ctx.now.step}`}` : '';
+        lines.push(`• ${oneLine(text)}${now}`);
+      }
+      lines.push('**Rotations**', ...(rotations.size ? [] : ['None yet.']));
+      for (const [name, { steps, afterSeed, exclude }] of rotations) {
+        const parts = [count(steps.length, 'step'), afterSeed && 'after seed', exclude.length && count(exclude.length, 'exclusion')];
+        lines.push(`• ${oneLine(name)} (${parts.filter(Boolean).join(', ')})`);
+      }
+      return {
+        lines,
+        foot: errors.length ? ['❌ Cannot be saved yet:', ...errors.map((e) => `• ${oneLine(e)}`)] : [],
+        rows: [
+          row(
+            button(d, 'schedule', 'Schedule', { style: 1 }),
+            button(d, 'rotations', 'Rotations', { style: 1 }),
+            button(d, 'zone', 'Time zone'),
+            button(d, 'save', 'Save', { style: 3, disabled: errors.length > 0 || !(changed || d.mustSave) }),
+            button(d, 'cancel', 'Cancel', { style: 4 })
+          )
+        ]
+      };
+    },
+    on: {
+      zone: (d) => ask(d, 'zoneset', 'Time zone', [{ key: 'zone', label: 'All times are in this zone', value: d.config.timezone, max_length: 60 }]),
+      zoneset: (d, { input, ctx }) => tryChange(d, ctx, 'timezone', (config) => (config.timezone = input.getTextInputValue('zone').trim())),
+      cancel: () => ({ close: 'Cancelled.' })
+    }
+  }
+};
+
+// ctx: { check(text) → { config, errors }, now: { text, step } | null, sourceMissing }
+export function editorView(d, ctx) {
+  const { lines, rows, foot = [] } = SCREENS[d.screen].view(d, ctx);
+  const end = foot.length ? `\n${clipLines(foot, 1000)}` : '';
+  return {
+    content: clipLines([...(d.notice ? d.notice.split('\n') : []), ...lines], 2000 - end.length) + end,
+    components: rows,
+    attachments: [] // takes files of the screen before off the message
+  };
+}
+
+// A click or a filled in window. input: values of the menu or fields of the window. An action the current screen
+// does not have changes nothing.
+export function editorClick(d, action, arg, input, ctx) {
+  const act = SCREENS[d.screen].on[action];
+  if (!act) return undefined;
+  d.notice = '';
+  const result = act(d, { arg, input, ctx }) || undefined;
+  if (!result) d.rev++;
+  return result?.modal || result?.close || result?.run ? result : undefined;
 }

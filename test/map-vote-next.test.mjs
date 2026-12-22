@@ -63,8 +63,8 @@ for (const f of ['map-vote-next.js', 'map-vote-next-rotation.mjs', 'map-vote-nex
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
-const { parseRotation, activeEntry, drawStep, hitsRepeat } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
-const { sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView, pickerStep } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-screens.mjs')));
+const { parseRotation, activeEntry, drawStep, hitsRepeat, renderRotation } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
+const { sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView, pickerStep, editorText } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-screens.mjs')));
 const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, renderExclusions, ownExclusions, isMarked, sameRound, noBackupReason, parseSizeKm } = mod;
 
 const LAYERS = {
@@ -2155,4 +2155,320 @@ test('LayerVoting.cfg half restored when SquadJS dies: the backup survives', asy
   t.after(() => env.plugin.unmount());
   assert.equal(env.file(), ORIGINAL);
   assert.equal(backupText(env), ORIGINAL);
+});
+
+// ---- rotation editor ----
+
+// Discord refuses a message that breaks one of these limits.
+function assertDiscord({ content, components = [], files = [] }) {
+  assert.ok(content.length > 0 && content.length <= 2000, `content has ${content.length} characters`);
+  assert.ok(components.length <= 5, `${components.length} rows`);
+  const seen = new Set();
+  for (const { components: parts } of components) {
+    assert.ok(parts.length >= 1 && parts.length <= 5, `${parts.length} parts in a row`);
+    for (const c of parts) {
+      assert.ok(c.custom_id.length <= 100 && !seen.has(c.custom_id), `custom ID ${c.custom_id}`);
+      seen.add(c.custom_id);
+      if (c.type === 2) {
+        assert.ok(c.label.trim() && c.label.length <= 80, `button "${c.label}"`);
+        continue;
+      }
+      assert.equal(parts.length, 1, 'a menu fills its row');
+      assert.ok(c.placeholder.length <= 150, c.placeholder);
+      assert.ok(c.options.length >= 1 && c.options.length <= 25, `${c.options.length} options`);
+      assert.equal(new Set(c.options.map((o) => o.value)).size, c.options.length, 'values are unique');
+      for (const o of c.options) assert.ok(o.label.trim() && o.label.length <= 100 && o.value && o.value.length <= 100, JSON.stringify(o));
+      assert.ok((c.max_values ?? 1) <= c.options.length && (c.min_values ?? 1) <= (c.max_values ?? 1));
+      assert.ok(c.options.filter((o) => o.default).length <= (c.max_values ?? 1), 'chosen');
+    }
+  }
+  for (const f of files) assert.ok(f.attachment.length > 0 && f.name, 'empty attachment');
+}
+
+// An admin in front of the editor: can only use what is on the screen and enabled.
+function editorOf(env, user = 'u1') {
+  const ed = {
+    screen: null, // the editor's message
+    says: null, // last private answer next to it
+    files: [],
+    modal: null,
+    get text() {
+      return ed.screen.content;
+    },
+    part: (action) => ed.screen.components.flatMap((r) => r.components).find((c) => c.custom_id.split(':').slice(3).join(':') === action),
+    async send(i) {
+      i.user.id = user;
+      i.showModal = async (m) => i.log.push({ type: 'modal', payload: m });
+      ed.modal = null;
+      await env.plugin.onInteraction(i);
+      const answers = i.log.filter((e) => !e.type.startsWith('defer'));
+      assert.ok(answers.length, 'a click without an answer: "This interaction failed"');
+      for (const { type, payload } of answers) {
+        if (type === 'modal') {
+          ed.modal = payload;
+          assert.ok(payload.title.length <= 45 && payload.custom_id.length <= 100);
+          for (const { components: [f] } of payload.components) {
+            assert.ok(f.label.length <= 45 && (f.value ?? '').length <= (f.max_length ?? 4000), JSON.stringify(f));
+            assert.notEqual(f.value, ''); // Discord refuses an empty prefilled value
+          }
+          continue;
+        }
+        const message = typeof payload === 'string' ? { content: payload } : payload;
+        assertDiscord(message);
+        ed.files = message.files ?? [];
+        if (type === 'reply') ed.says = message.content;
+        else ed.screen = { components: [], ...message };
+      }
+      return ed;
+    },
+    command: (sub, file) => ed.send(Object.assign(interaction(sub), { commandName: 'rotation', options: { getSubcommand: () => sub, getAttachment: () => file } })),
+    press(action, ...values) {
+      const c = ed.part(action);
+      assert.ok(c, `no "${action}" on the screen:\n${ed.text}`);
+      assert.ok(!c.disabled, `"${action}" is disabled:\n${ed.text}`);
+      if (c.type === 3) for (const v of values) assert.ok(c.options.some((o) => o.value === v), `no option ${v} in ${action}`);
+      return ed.send(click(c.custom_id, values));
+    },
+    // fills in the open input window; fields left out keep what is in them
+    type(fields) {
+      const inputs = new Map(ed.modal.components.map((r) => [r.components[0].custom_id, r.components[0]]));
+      for (const key of Object.keys(fields)) assert.ok(inputs.has(key), `no field ${key}`);
+      const i = click(ed.modal.custom_id);
+      i.fields = { getTextInputValue: (key) => fields[key] ?? inputs.get(key).value ?? '' };
+      return ed.send(i);
+    }
+  };
+  return ed;
+}
+const edit = (env, user) => editorOf(env, user).command('edit');
+const draftOf = (env, user = 'u1') => JSON.parse(editorText(env.plugin.editors.get(user)));
+const noFile = () => path.join(fs.mkdtempSync(path.join(TMP, 'rot-')), 'rotation.json');
+
+const STYLE = `{
+  "timezone": "Europe/Berlin",
+  "schedule": [
+    { "days": "mon-fri", "from": "10:00", "rotation": "day" },
+    { "days": "sat,sun", "from": "10:00", "rotation": "evening" },
+    { "from": "02:00", "rotation": null }
+  ],
+  "rotations": {
+    "day": {
+      "steps": [
+        { "layers": ["Narva_RAAS_v1", "Kokan_AAS_v1"] }
+      ]
+    },
+    "evening": {
+      "exclude": ["CAF+Armored", "+AirAssault"],
+      "noRepeat": { "map": 4, "layer": 10 },
+      "afterSeed": { "layers": ["Harju_RAAS_v1"] },
+      "steps": [
+        { "maps": ["Mestia", "Kokan"], "modes": ["AAS", "RAAS"] },
+        { "layers": ["Harju_RAAS_v1|RGF+Armored|+AirAssault"] }
+      ]
+    }
+  }
+}
+`;
+
+test('renderRotation: README style, the content survives', () => {
+  assert.equal(renderRotation(parse(STYLE).config), STYLE);
+  const { config } = parse(rotationFile({ schedule: [{ days: 'fri-mon', from: '10:00', rotation: 'day' }, { days: 'tue,thu', from: '10:00', rotation: 'day' }] }));
+  config.rotations.get('day').noRepeat.layer = 5;
+  const again = parse(renderRotation(config)).config;
+  assert.deepEqual([...again.schedule[0].days].sort(), [0, 1, 5, 6]);
+  assert.match(renderRotation(config), /"mon,fri-sun"[^]*"tue,thu"[^]*"noRepeat": \{ "layer": 5 \}/);
+  assert.equal(renderRotation(again), renderRotation(config));
+  const empty = renderRotation({ timezone: 'UTC', schedule: [], rotations: new Map() });
+  assert.deepEqual(parse(empty).errors, []);
+});
+
+test('/rotation: registered only with rotationPath, answers without it, roles, channel, database', async (t) => {
+  clock(t, EVE);
+  const off = await makeEnv();
+  const env = await rotEnv(EVE);
+  const dead = await rotEnv(EVE, { findFails: 99 });
+  for (const e of [off, env, dead]) t.after(() => e.plugin.unmount());
+  assert.deepEqual(off.client.created.map((c) => c.data.name), ['nextvote']);
+  assert.deepEqual(env.client.created.map((c) => c.data.name), ['nextvote', 'rotation']);
+  assert.deepEqual(env.client.created[1].data.options.map((o) => o.name), ['edit', 'download', 'upload']);
+  assert.equal((await editorOf(off).command('edit')).says, 'No rotation here: the option rotationPath is empty.');
+  assert.match((await editorOf(dead).command('edit')).says, /Could not load the state/);
+  const call = (opts) => Object.assign(interaction('edit', {}, opts), { commandName: 'rotation' });
+  assert.match((await editorOf(env).send(call({ roles: ['other'] }))).says, /not allowed to use \/rotation/);
+  const elsewhere = call({ channelId: 'other' });
+  await env.plugin.onInteraction(elsewhere);
+  assert.deepEqual(elsewhere.log, []);
+});
+
+test('editor: opens on the file and marks what runs now', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const ed = await edit(env);
+  assert.match(ed.text, /time zone UTC/);
+  assert.match(ed.text, /daily 10:00 → day\n/);
+  assert.match(ed.text, /daily 16:00 → evening +◀ now, step 1\/2/);
+  assert.match(ed.text, /day \(1 step\)/);
+  assert.match(ed.text, /evening \(2 steps\)/);
+  assert.doesNotMatch(ed.text, /unsaved|❌|⚠️/);
+  assert.equal(ed.part('save').disabled, true);
+  assert.deepEqual(draftOf(env), rotationFile());
+});
+
+test('editor: a hand edit made a moment ago is what it opens on', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  setRotation(env, rotationFile({ timezone: 'Europe/Berlin' }));
+  const ed = await edit(env);
+  assert.match(ed.text, /time zone Europe\/Berlin/);
+  assert.match(ed.text, /◀ now/); // taken over before it opens
+});
+
+test('editor: what it starts from', async (t) => {
+  clock(t, EVE);
+  const open = async (over, prepare) => {
+    const env = await rotEnv(EVE, over);
+    t.after(() => env.plugin.unmount());
+    prepare?.(env);
+    const ed = await edit(env);
+    return { ed, env, drafts: env.plugin.editors.size };
+  };
+  const mod = rotationFile({ rotations: { day: { steps: [{ layers: ['Mod_AAS_v1'] }] }, evening: { steps: [{ layers: ['Narva_RAAS_v1'] }] } } });
+  const oneSourceDown = {
+    extra: { layerSources: ['http://a', 'http://mod'] },
+    fetch: async (url) => {
+      if (url === 'http://mod') throw new Error('offline');
+      return new Response(JSON.stringify(ROT));
+    }
+  };
+
+  const rejected = await open({}, (env) => setRotation(env, '{'));
+  assert.match(rejected.ed.text, /^The file on the disk has errors and is not in use\. Saving replaces it\.\n/);
+  assert.match(rejected.ed.text, /evening/);
+  assert.doesNotMatch(rejected.ed.text, /unsaved/);
+  assert.equal(rejected.ed.part('save').disabled, false);
+
+  const missing = await open({}, (env) => fs.rmSync(env.rotationPath));
+  assert.match(missing.ed.text, /^The file is missing\. Saving creates it again\.\n/);
+  assert.equal(missing.ed.part('save').disabled, false);
+
+  const never = await open({ rotation: undefined, extra: { rotationPath: noFile() } });
+  assert.match(never.ed.text, /There is no file yet/);
+  assert.ok(never.ed.text.includes(`time zone ${Intl.DateTimeFormat().resolvedOptions().timeZone}`));
+  assert.deepEqual(draftOf(never.env).schedule, []);
+
+  const broken = await open({ rotation: rotationFile({ timezone: 'Foo/Bar' }) });
+  assert.match(broken.ed.text, /timezone: must be a time zone/);
+  assert.match(broken.ed.text, /\/rotation download/);
+  assert.deepEqual([broken.ed.screen.components, broken.drafts], [[], 0]);
+
+  const unreadable = await open({ rotation: undefined, extra: { rotationPath: TMP } }); // a folder
+  assert.match(unreadable.ed.text, /cannot read the file/);
+  assert.equal(unreadable.drafts, 0);
+
+  const unsure = await open({ rotation: mod, ...oneSourceDown });
+  assert.equal(unsure.ed.text, 'A layer source is unreachable, the file cannot be checked. Try again in a few minutes.');
+  assert.equal(unsure.drafts, 0);
+
+  const surelyBroken = await open({ rotation: '{', ...oneSourceDown });
+  assert.match(surelyBroken.ed.text, /not valid JSON/);
+
+  // the last valid version needs the missing source, and the file is gone: opening empty would lose it
+  const paused = await open({
+    ...oneSourceDown,
+    rotation: undefined,
+    extra: { ...oneSourceDown.extra, rotationPath: noFile() },
+    state: { backup: backupOf(ORIGINAL), list: null, rotation: { raw: JSON.stringify(mod), entry: null, name: null, step: 0, live: null } }
+  });
+  assert.match(paused.ed.text, /cannot be checked/);
+  assert.equal(paused.drafts, 0);
+
+  const partly = await open(oneSourceDown);
+  assert.match(partly.ed.text, /⚠️ A layer source is unreachable/);
+  assert.equal(partly.drafts, 1);
+
+  const none = await open({ fetchFails: true });
+  assert.match(none.ed.text, /Layer source unreachable/);
+  assert.equal(none.drafts, 0);
+});
+
+test('editor: the time zone comes from an input window, a wrong one is not taken over', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const ed = await edit(env);
+  await ed.press('zone');
+  assert.equal(ed.modal.components[0].components[0].value, 'UTC');
+  await ed.type({ zone: 'Foo/Bar' });
+  assert.match(ed.text, /❌ timezone: must be a time zone/);
+  assert.equal(draftOf(env).timezone, 'UTC');
+  await ed.press('zone');
+  await ed.type({ zone: ' Europe/Berlin ' });
+  assert.equal(draftOf(env).timezone, 'Europe/Berlin');
+  assert.match(ed.text, /unsaved changes/);
+  assert.doesNotMatch(ed.text, /❌/); // the report is gone
+  assert.equal(ed.part('save').disabled, false);
+  assert.equal(JSON.parse(fs.readFileSync(env.rotationPath, 'utf8')).timezone, 'UTC'); // nothing written
+});
+
+test('editor: drafts are private, expire after 60 minutes and survive /rotation edit', async (t) => {
+  const go = clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const ed = await edit(env);
+  await ed.press('zone');
+  await ed.type({ zone: 'Europe/Berlin' });
+  const older = ed.part('schedule').custom_id;
+
+  const other = editorOf(env, 'u2');
+  await other.send(click(older));
+  assert.equal(other.says, 'This editor expired, run /rotation edit again.');
+  await other.command('edit');
+  assert.match(other.text, /time zone UTC/); // a draft of their own
+
+  go('2026-12-22T17:59:00Z');
+  await ed.command('edit');
+  assert.match(ed.text, /^Your draft from <t:\d+:t>\. Cancel starts over from the file\.\n/);
+  assert.match(ed.text, /time zone Europe\/Berlin/);
+  await ed.send(click(older));
+  assert.equal(ed.says, 'This editor expired, run /rotation edit again.');
+
+  go('2026-12-22T18:59:30Z');
+  ed.says = null;
+  await ed.press('zone');
+  assert.equal(ed.modal, null);
+  assert.match(ed.says, /expired/);
+  await ed.command('edit');
+  assert.match(ed.text, /time zone UTC/);
+
+  await ed.press('cancel');
+  assert.deepEqual([ed.text, ed.screen.components, env.plugin.editors.has('u1')], ['Cancelled.', [], false]);
+  await ed.command('edit'); // no changes: starts from the file as it is now
+  setRotation(env, rotationFile({ timezone: 'Europe/Paris' }));
+  await ed.command('edit');
+  assert.match(ed.text, /time zone Europe\/Paris/);
+
+  const c = click(ed.part('zone').custom_id, [], { roles: ['other'] }); // lost the role meanwhile
+  await env.plugin.onInteraction(c);
+  assert.match(text(c), /not allowed to use \/rotation/);
+});
+
+test('editor: a click on an outdated screen changes nothing', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const ed = await edit(env);
+  const cancel = ed.part('cancel').custom_id;
+  await ed.press('zone');
+  const typed = { ...ed.modal };
+  await ed.type({ zone: 'Europe/Berlin' });
+  await ed.send(click(cancel)); // sent before the screen changed
+  assert.match(ed.text, /time zone Europe\/Berlin/);
+  assert.equal(env.plugin.editors.has('u1'), true);
+  ed.modal = typed; // the same window on a second device
+  await ed.type({ zone: 'Europe/Paris' });
+  assert.equal(draftOf(env).timezone, 'Europe/Berlin');
+  await ed.press('cancel');
+  assert.equal(ed.text, 'Cancelled.');
 });
