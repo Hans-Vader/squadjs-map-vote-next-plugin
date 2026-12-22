@@ -164,12 +164,16 @@ round against the list as usual.
 ### When the file is edited during a rotation
 
 - The step number stays. If that step no longer exists, the rotation starts over at step 1. **[call]**
+- If the file is edited during a vote, the step behind the one that was voted on comes next, wherever that is now. If the
+  one voted on was removed, the step that took its place comes next. **[call]**
 - If the entry in force gets another time or rotation, that counts as a start: step 1. **[call]**
 - The confirmation in the channel names the step the rotation is at now, e.g. `evening, step 2/5`.
 
 ### Round history
 
 The round history for `noRepeat` is kept in the state row. Rounds that SquadJS missed completely are missing there.
+The map name of a round comes from the layer source; if that was down, the name is added once it is back, and a list
+that was drawn without it is drawn again.
 
 ### What is written where
 

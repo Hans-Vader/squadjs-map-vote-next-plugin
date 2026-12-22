@@ -177,7 +177,8 @@ A JSON file says what is up for vote. A **schedule** picks a **rotation** by wee
 - Squad checks `ExcludedFactions.cfg` for every kind of layer change: `AdminSetNextLayer` and AfterSeedLayer cannot use
   an excluded faction either.
 - **Editing the file:** changes apply within about a minute, the channel gets a confirmation. The step number stays,
-  unless the time or rotation of the running entry changed. A file with errors is rejected as a whole and all errors
+  unless the time or rotation of the running entry changed. If you add, move or remove steps during a vote, the rotation
+  goes on behind the step that was voted on. A file with errors is rejected as a whole and all errors
   are listed in the channel; the last valid version stays in force, also after a restart.
 - **A layer source is unreachable when SquadJS starts** and the file cannot be checked without it: the list on the
   server stays for its vote, then the default list applies until the source is back. The channel is told.
@@ -246,6 +247,9 @@ and where it says that the default list comes back, a running rotation puts its 
   whether the next round is running and brings the default list back as soon as it is.
 - **Database unreadable on start:** The plugin reports this in the channel, locks `set` and `reset` and retries
   every 60 s. That way it never overwrites the stored backup with an empty state.
+- **Database cannot be written:** Votes and the rotation go on, but `/nextvote set` is refused, changes to
+  `ExcludedFactions.cfg` wait, and a SquadJS restart would continue from an older state. The channel is told once, and
+  again when saving works.
 - **List not applied:** If the file could not be written or reloaded before round end (SFTP/RCON down), the plugin
   retries every 60 s. If it still fails by round end, the list is dropped and the admin who set it is mentioned in
   the channel.
