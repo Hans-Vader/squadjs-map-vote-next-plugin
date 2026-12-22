@@ -781,8 +781,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
         return (await this.runSync()) ? null : this.lastSync.error;
       }
       try {
-        await this.restoreFiles(); // no list: still put back a stray plugin file
-        await this.saveSafe();
+        await this.sync({ force: true }); // no list: still put back a stray plugin file
         return null;
       } catch (err) {
         return err.message;
@@ -1004,23 +1003,47 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return true;
   }
 
-  async sync() {
+  // What a file should hold right now: the admin list, else the operator's version (null = no backup of it).
+  wanted(f) {
     const list = this.state.list;
-    if (!list) return;
-    if (list.done) {
-      await this.restoreFiles(); // files first, then DB
-      this.state.list = null;
-      await this.saveSafe();
-      return;
-    }
-    if (list.roundEndedAt) return; // vote running: wait for NEW_GAME
-    const written = [];
+    const backup = this.backupBuf(f);
+    return list && !list.done ? renderList(list.entries, backup) : backup;
+  }
+
+  // Brings every file to wanted(f), with one reload for all. Throws if anything fails; runSync() retries.
+  // force: also during a vote, and reload even if every file is right already.
+  async sync({ force = false } = {}) {
+    const list = this.state.list;
+    const active = list && !list.done;
+    if (active && list.roundEndedAt) return; // vote running: wait for NEW_GAME
+    if (this.locked() && !force && !list?.done) return;
+
+    const saved = Object.fromEntries(FILES.map(({ key }) => [key, this.state[key]]));
+    const reads = [];
     for (const f of this.files()) {
       const current = await this.readFile(f);
       if (this.absent(f, current)) continue;
       if (current && !isMarked(current)) this.takeBackup(f, current);
-      const wanted = renderList(list.entries, this.backupBuf(f));
-      if (current && current.equals(wanted)) continue;
+      reads.push({ f, current });
+    }
+    if (FILES.some(({ key }) => this.state[key] !== saved[key])) {
+      try {
+        await this.save(); // a new backup must be safe before its file is overwritten
+      } catch (err) {
+        Object.assign(this.state, saved); // so the next pass sees the change again
+        throw err;
+      }
+    }
+
+    const written = [];
+    const unbacked = [];
+    for (const { f, current } of reads) {
+      const wanted = this.wanted(f);
+      if (!wanted) {
+        unbacked.push(f.name);
+        continue;
+      }
+      if (current?.equals(wanted)) continue;
       const previous = current && !this.looksTruncated(f, current) ? current : this.backupBuf(f);
       try {
         await this.writeFile(f, wanted);
@@ -1031,29 +1054,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
       }
       written.push({ f, previous });
     }
-    if (written.length || !list.applied) {
-      await this.reload();
-      list.applied = true;
-    }
-    await this.saveSafe();
-  }
 
-  // Reloads even when nothing was written: a reload that failed after the files went back must be retried.
-  async restoreFiles() {
-    const unbacked = [];
-    for (const f of this.files()) {
-      const current = await this.readFile(f);
-      if (this.absent(f, current)) continue;
-      if (current && !isMarked(current) && this.takeBackup(f, current)) continue;
-      const backup = this.backupBuf(f);
-      if (!backup) {
-        unbacked.push(f.name);
-        continue;
-      }
-      await this.writeFile(f, backup);
-    }
-    await this.reload();
+    // A done list reloads even when nothing was written: a reload that failed after the files went back must be retried.
+    if (written.length || force || list?.done || (active && !list.applied)) await this.reload();
     if (unbacked.length) throw new Error(`no backup, ${unbacked.join(' and ')} stays as it is`);
+    if (active) list.applied = true;
+    else this.state.list = null;
+    await this.saveSafe();
   }
 
   stopRetry() {

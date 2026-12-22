@@ -1308,3 +1308,19 @@ test('hitsRepeat: only what noRepeat covers', () => {
   assert.equal(hit('Kokan_AAS_v1', { map: 0, layer: 1 }), true);
   assert.equal(hit('Narva_RAAS_v1', { map: 9, layer: 9 }), false);
 });
+
+// ---- rotation: one write path ----
+
+test('a new backup reaches the database before its file is overwritten', async (t) => {
+  const env = await makeEnv({ state: { backup: backupOf(ORIGINAL), list: listOf({ applied: true }) } });
+  t.after(() => env.plugin.unmount());
+  fs.writeFileSync(env.filePath, 'Narva_RAAS_v1\n'); // operator edits by hand
+  env.db.failNext = 2;
+  env.db.failMsg = 'disk full'; // not a "busy" error, so no inner retries
+  assert.equal(await env.plugin.runSync(), false);
+  assert.equal(await env.plugin.runSync(), false); // the retry must not take the unsaved backup for a saved one
+  assert.equal(env.file(), 'Narva_RAAS_v1\n');
+  assert.equal(await env.plugin.runSync(), true);
+  assert.equal(backupText(env), 'Narva_RAAS_v1\n');
+  assert.equal(env.file(), `${MARKER}\nAlBasrah_AAS_v1\n`);
+});
