@@ -1,6 +1,6 @@
 # Vote rotation – design
 
-Date: 2026-12-22 · Status: draft, waiting for approval
+Date: 2026-12-22 · Status: approved by the operator, with the after-seed list added on request
 
 Markers: **[decided]** = the server operator said so. **[call]** = chosen by the author, open to correction.
 
@@ -18,6 +18,7 @@ literally, and never deviate silently.
 
 - One file describes everything: weekdays, times, rotations, repeat blocks, exclusions. **[decided]**
 - Two kinds of step: a fixed list of layers, or maps plus allowed game modes. **[decided]**
+- A list of its own for the vote after a seed round. **[decided]**
 - Repeat blocks for maps and layers over a configurable number of rounds. **[decided]**
 - Configurable exclusion of factions and units, several at once, by writing `ExcludedFactions.cfg` and restoring it
   afterwards. **[decided]**
@@ -63,6 +64,7 @@ independent of `logReaderMode`. Empty or not set: no rotation, the plugin behave
     "evening": {
       "noRepeat": { "map": 4, "layer": 10 },
       "exclude": ["MEI", "CAF+Armored", "+AirAssault"],
+      "afterSeed": { "layers": ["Gorodok_RAAS_v1", "Fallujah_AAS_v1", "Mutaha_RAAS_v1"] },
       "steps": [
         { "maps": ["Mestia", "Kokan", "Harju"], "modes": ["AAS", "RAAS", "Invasion"] },
         { "layers": ["Narva_RAAS_v1", "Harju_RAAS_v1|RGF+Armored|+Mechanized"] }
@@ -81,6 +83,7 @@ independent of `logReaderMode`. Empty or not set: no rotation, the plugin behave
 | `rotations.<name>.steps` | At least one step; after the last one it starts over with the first. |
 | `rotations.<name>.noRepeat` | Optional. `map` and `layer`: number of rounds, 0 or missing = off. |
 | `rotations.<name>.exclude` | Optional. `Faction`, `Faction+Unit` or `+Unit`; applies to both teams. |
+| `rotations.<name>.afterSeed` | Optional. One step in the same format as in `steps`, on offer after a seed round. |
 | step `layers` | 1–6 entries in the syntax `/nextvote` already writes: `Layer` or `Layer\|Team1\|Team2`. |
 | step `maps` + `modes` | Map names (`mapName`) and game modes (`gamemode`) as in the layer source, case-insensitive. |
 
@@ -124,6 +127,20 @@ is told. **[call]**
   a layer from AfterSeedLayer) played something that `noRepeat` now blocks. In the last case the repeat block wins,
   because it is in the file and the draw is not; the new list is posted. **[call]**
 
+### After a seed round
+
+- While a round on a `Seed` layer runs, `LayerVoting.cfg` holds the `afterSeed` list of the active rotation instead of
+  the waiting step. The players vote on it as on any other list. **[call]**
+- It does not count as a step: the rotation goes on afterwards with the step that was waiting, so a day that starts
+  with seeding runs seed → `afterSeed` vote → step 1. **[call]**
+- It is per rotation, so it can differ by weekday and time. Without `afterSeed` the waiting step is on offer. **[call]**
+- Everything else is as for a step: drawing, `noRepeat` for `maps` + `modes`, `exclude`, override by `/nextvote set`.
+  The list is kept until a vote on it was won by one of its layers, then it is drawn anew for the next seed round.
+- If too few players are on at the end of the seed round (`LowPlayerCountThreshold`), Squad votes from the low players
+  file as before, usually on another seed layer.
+- It replaces the AfterSeedLayer plugin, which fixes one layer without a vote. If both run and AfterSeedLayer fixes a
+  layer, there is no vote and `afterSeed` has no effect. **[call]**
+
 ### When a step is done
 
 A step is done when its list was live on the server at a round end the plugin saw **and** the next round runs on one of
@@ -136,6 +153,7 @@ skipping one that was predefined. **[call]**
 | Admin or AfterSeedLayer fixed another next layer, no vote | stays |
 | Vote with a list from `/nextvote set` | stays |
 | Vote from the low players or night file | stays |
+| Vote on the `afterSeed` list | stays |
 | Game server restart, `AdminChangeLayer` | stays |
 | List did not reach the server in time (SFTP/RCON down) | stays |
 | SquadJS was offline at round end | stays |
@@ -157,7 +175,7 @@ The round history for `noRepeat` is kept in the state row. Rounds that SquadJS m
 
 | File | Manual list active | Rotation active | Neither |
 |---|---|---|---|
-| `LayerVoting.cfg` | manual list | list of the step | operator's version |
+| `LayerVoting.cfg` | manual list | list of the step; in a seed round the `afterSeed` list | operator's version |
 | `LayerVotingLowPlayers.cfg`, `LayerVotingNight.cfg` | manual list | operator's version | operator's version |
 | `ExcludedFactions.cfg` | rotation's `exclude`, if any | operator's version + `exclude` | operator's version |
 
@@ -176,7 +194,8 @@ The round history for `noRepeat` is kept in the state row. Rounds that SquadJS m
 - `/nextvote reset` drops the manual list. With an active rotation the step's list comes back, not the default list;
   the message says which.
 - `/nextvote status` also shows the rotation, the step (`2/4`), its list, the exclusions and the next schedule change.
-- When a new list goes live, the channel gets one message, e.g. `Next vote (evening, step 2/4):` plus the list.
+- When a new list goes live, the channel gets one message, e.g. `Next vote (evening, step 2/4):` or
+  `Next vote (evening, after seed):` plus the list.
 
 ### When things fail
 
@@ -211,7 +230,8 @@ Everything else does not depend on this, so `exclude` is built last.
   instead.
 - **`FirstLayer` in `VoteConfig.cfg` must be set**, best to a seed layer. If it is empty, the game server starts on the
   first line of `LayerVoting.cfg`, and with a rotation that is a layer of the current step: an empty server would come
-  up on a full-size layer, and AfterSeedLayer, which only acts on seed layers, would do nothing.
+  up on a full-size layer, and the `afterSeed` vote would never come.
+- Turn off the AfterSeedLayer plugin when `afterSeed` is used.
 - `LayerOptionsNumber` must be 6 so that no list is cut. `UniqueMap=false` is needed if a step has two layers of one
   map. Squad's own `MapSkipRounds`/`LayerSkipRounds` should not get in the way: per the wiki, Squad fills up with
   blocked options when there are too few.
