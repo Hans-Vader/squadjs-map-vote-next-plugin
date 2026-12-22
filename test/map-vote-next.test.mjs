@@ -1631,3 +1631,23 @@ test('after seed: another seed round keeps it, maps follow noRepeat, no afterSee
   t.after(() => plain.plugin.unmount());
   assert.equal(plain.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
 });
+
+// ---- rotation: commands ----
+
+test('status and reset know the rotation', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const status = async () => { const i = interaction('status'); await env.plugin.onInteraction(i); return text(i); };
+  assert.match(await status(), /\*\*Rotation:\*\* evening, step 1\/2:\n1\. `Kokan_AAS_v1`\n2\. `Mestia_AAS_v1`/);
+  assert.match(await status(), /\*\*Next change:\*\* Wed 10:00 → day/);
+  await setVia(env, ['Harju_AAS_v1']);
+  assert.match(await status(), /Admin list[\s\S]*Harju_AAS_v1[\s\S]*Rotation:\*\* evening, step 1\/2/);
+  await env.plugin.onInteraction(interaction('reset'));
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.ok(env.channel.sent.some((m) => m.includes('reset the admin list. The rotation goes on (evening, step 1/2).')));
+  assert.ok(!env.channel.sent.some((m) => /default list (is )?active/i.test(m)));
+  setRotation(env, '{');
+  await tick(env);
+  assert.match(await status(), /Rotation file rejected, the last valid version is in use/);
+});

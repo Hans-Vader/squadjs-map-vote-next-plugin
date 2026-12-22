@@ -52,7 +52,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const numbered = (entries) => entries.map((e, i) => `${i + 1}. \`${e}\``);
 const sameJson = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 const listText = (entries) => entries.map((e) => `\`${e}\``).join(', ');
-const RESTORE_PENDING = '⚠️ The default list could not be restored yet, retrying every 60 s.';
 
 // Discord rejects messages over 2000 characters.
 function clipLines(lines, max = 2000) {
@@ -771,7 +770,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const lines = [this.locked() ? `**Phase:** vote in progress (locked until ${ts(this.lockedUntil, 't')})` : '**Phase:** round in progress'];
     if (!this.loaded) lines.unshift(NOT_LOADED_TEXT);
     if (!list) {
-      lines.push('**Admin list:** none, the vote uses the default list.');
+      lines.push(this.target() ? '**Admin list:** none.' : '**Admin list:** none, the vote uses the default list.');
     } else {
       const phase = list.done
         ? 'being restored'
@@ -785,6 +784,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
       lines.push(`**Admin list** (${phase}) by ${list.setterName}, ${ts(list.setAt)}:`);
       lines.push(...numbered(list.entries));
     }
+    if (this.options.rotationPath) lines.push(...this.rotationStatus());
     for (const f of this.files()) {
       const backup = this.state[f.key];
       if (backup || !f.optional) lines.push(`**Backup ${f.name}:** ${backup ? `present, taken ${ts(backup.at)}` : 'none'}`);
@@ -818,7 +818,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     }
     await interaction.editReply('Reset.');
     const name = interaction.member?.displayName ?? interaction.user.username;
-    await this.notify(`↩️ ${name} reset the admin list. The default list is active.`);
+    await this.notify(`↩️ ${name} reset the admin list. ${this.fallback().active}`);
   }
 
   // ---- queue, database, messages ----
@@ -1152,6 +1152,41 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return kind === 'seed' ? `${r.name}, after seed` : `${r.name}, step ${r.step + 1}/${r.steps}`;
   }
 
+  // What is up for vote without an admin list, for messages.
+  fallback() {
+    const target = this.target();
+    return target
+      ? {
+          name: "the rotation's list",
+          active: `The rotation goes on (${this.rotationLabel(target.kind)}).`,
+          pending: "⚠️ The rotation's list is not on the server yet, retrying every 60 s."
+        }
+      : {
+          name: 'the default list',
+          active: 'The default list is active.',
+          pending: '⚠️ The default list could not be restored yet, retrying every 60 s.'
+        };
+  }
+
+  rotationStatus() {
+    const r = this.state.rotation;
+    const target = this.target();
+    const lines = [];
+    if (target) {
+      const missing = !this.adminListActive() && !sameJson(r.live, target) ? ' (not on the server yet)' : '';
+      lines.push(`**Rotation:** ${this.rotationLabel()}${missing}:`, ...numbered(r.draw));
+      if (target.kind === 'seed') lines.push('**After this seed round:**', ...numbered(target.entries));
+    } else {
+      lines.push('**Rotation:** none right now, the default list applies.');
+    }
+    const next = this.rotation && activeEntry(this.rotation, Date.now())?.next;
+    if (next) lines.push(`**Next change:** ${next.day} ${next.from} → ${next.rotation ?? 'default list'}`);
+    if (this.rotationError) {
+      lines.push(`⚠️ Rotation file rejected, ${this.rotation ? 'the last valid version is in use' : 'there is no valid version'}.`);
+    }
+    return lines;
+  }
+
   // Follows the clock and the file. Runs every minute and after each round change, always in the queue.
   async rotationTick() {
     if (!this.options.rotationPath || !this.loaded || this.locked()) return; // vote running: nothing changes
@@ -1344,9 +1379,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
     list.done = true;
     await this.saveSafe();
     const restored = await this.runSync();
+    const fallback = this.fallback();
     await this.notify(
       `<@${list.setterId}> Your list for the next vote (${listText(list.entries)}) was discarded: ${reason}. ` +
-        `${restored ? 'The default list is active again.' : RESTORE_PENDING} Please set it again if needed.`
+        `${restored ? (this.target() ? fallback.active : 'The default list is active again.') : fallback.pending} Please set it again if needed.`
     );
   }
 
@@ -1416,16 +1452,14 @@ export default class MapVoteNext extends DiscordBasePlugin {
     list.done = true;
     await this.saveSafe();
     const restored = await this.runSync();
+    const fallback = this.fallback();
     if (list.applied) {
-      await this.notify(
-        restored
-          ? '🗳️ Vote done, default list active again. The next list can be set.'
-          : `🗳️ Vote done. ${RESTORE_PENDING}`
-      );
+      const done = this.target() ? `🗳️ Vote done. ${fallback.active}` : '🗳️ Vote done, default list active again.';
+      await this.notify(restored ? `${done} The next list can be set.` : `🗳️ Vote done. ${fallback.pending}`);
     } else {
       await this.notify(
         `<@${list.setterId}> Your list (${listText(list.entries)}) did not reach the server, ` +
-          `the vote ran with the default list. Please set it again.${restored ? '' : ` ${RESTORE_PENDING}`}`
+          `the vote ran with ${fallback.name}. Please set it again.${restored ? '' : ` ${fallback.pending}`}`
       );
     }
   }

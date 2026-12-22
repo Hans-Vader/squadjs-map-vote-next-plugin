@@ -1,8 +1,14 @@
 # MapVoteNext – SquadJS plugin
 
-Admins pick in a Discord channel which layers the **next** map vote offers. The plugin writes `LayerVoting.cfg` on
-the game server (and `LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg` next to it, if present), sends
-`AdminReloadServerConfig` via RCON and, after the vote, puts back the files that were active before. State lives in the database. After a crash of SquadJS or the game server, the plugin restores the
+Decides which layers the map vote offers, in two ways:
+
+- **Next vote:** admins pick the layers for the next vote in a Discord channel.
+- **[Rotation](#rotation)** (optional): a file defines in advance what is up for vote, round after round, by weekday
+  and time.
+
+The plugin writes `LayerVoting.cfg` on the game server (for an admin's list also `LayerVotingLowPlayers.cfg` /
+`LayerVotingNight.cfg` next to it, if present), sends `AdminReloadServerConfig` via RCON and puts back the files that
+were active before. State lives in the database. After a crash of SquadJS or the game server, the plugin restores the
 right state.
 
 Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudMuecke/POCMapvoteNEXT).
@@ -23,7 +29,8 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
     option with a random game mode.
   - `CanRegenerateLayerList=false`: a regenerated list could replace the chosen options.
   - `LowPlayerCountThreshold` and `NightTime` switch the vote to `LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg`.
-    The plugin writes the list to every one of these files that exists, so it does not matter which one is active.
+    The plugin writes an admin's list to every one of these files that exists, so it does not matter which one is
+    active. The rotation only writes `LayerVoting.cfg`.
 - **A normal `LayerVoting.cfg`** on the server. It is backed up on first start and serves as the default list.
 - **`LayerVotingLowPlayers.cfg` / `LayerVotingNight.cfg`:** Squad votes from these instead of `LayerVoting.cfg` while
   few players are on or at night. The plugin looks for them in the folder of `layerVotingPath`; each one it finds gets
@@ -42,7 +49,9 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
 
 ## Installation
 
-Copy `map-vote-next.js` to `squad-server/plugins/` and add it to `config.json`:
+Copy **both** `map-vote-next.js` and `map-vote-next-rotation.mjs` to `squad-server/plugins/`. Do not rename the second
+one: SquadJS loads every `.js` file in that folder as a plugin and would crash on it, hence `.mjs`. Then add the plugin
+to `config.json`:
 
 ```json
 {
@@ -65,6 +74,7 @@ Copy `map-vote-next.js` to `squad-server/plugins/` and add it to `config.json`:
 | `adminRoleIDs` | yes | – | Roles allowed to use `/nextvote` |
 | `layerVotingPath` | yes | – | Path to `LayerVoting.cfg` as the transport sees it: local for `tail`, on the SFTP/FTP server otherwise. `LayerVotingLowPlayers.cfg` and `LayerVotingNight.cfg` are looked for in the same folder |
 | `layerSources` | no | SquadLayerList `main` | `layers.json` URLs; on duplicate `rawName` the first source wins (e.g. add `…/SquadLayerList/main/mods/supermod/layers.json`) |
+| `rotationPath` | no | – | Path of the [rotation](#rotation) file on the machine SquadJS runs on (inside the container, if there is one). Not on the game server, whatever `logReaderMode` says. Empty: no rotation |
 
 Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `factions[]` with `factionId` and
 `availableOnTeams`. The plugin skips entries without these fields; factions without a team count for no team.
@@ -95,16 +105,89 @@ are dropped. A source larger than 32 MB is rejected.
   The plugin writes `Layer` or `Layer|Team1|Team2` (e.g. `Gorodok_RAAS_v1|RGF+Armored|+Mechanized`) and checks every
   entry against the layer source again on Set. A draft lives in memory: it expires 10 minutes after the last click
   and does not survive a SquadJS restart. Running `set` again starts a new draft; older picker messages stop working.
-- `/nextvote status` – phase, active list, backup, last sync.
-- `/nextvote reset` – discards the list and restores the default list. Works during the vote too.
+- `/nextvote status` – phase, active list, backup, last sync; with a rotation also its step, list and next change.
+- `/nextvote reset` – discards the list and restores the default list, or the rotation's list if one is running. Works
+  during the vote too.
 
 Errors are visible only to the caller. Success messages and status are visible to the whole channel.
 
+## Rotation
+
+A JSON file says what is up for vote. A **schedule** picks a **rotation** by weekday and time; a rotation is a list of
+**steps**, and each step is one vote. Set `rotationPath` to the file:
+
+```json
+{
+  "timezone": "Europe/Berlin",
+  "schedule": [
+    { "days": "mon-fri", "from": "10:00", "rotation": "day" },
+    { "days": "mon-fri", "from": "16:00", "rotation": "evening" },
+    { "days": "sat,sun", "from": "10:00", "rotation": "evening" },
+    { "from": "02:00", "rotation": null }
+  ],
+  "rotations": {
+    "day": {
+      "steps": [
+        { "layers": ["Narva_RAAS_v1", "Gorodok_AAS_v1", "Harju_RAAS_v1"] },
+        { "layers": ["Yehorivka_RAAS_v2", "Mutaha_AAS_v1", "Chora_RAAS_v1"] }
+      ]
+    },
+    "evening": {
+      "noRepeat": { "map": 4, "layer": 10 },
+      "afterSeed": { "layers": ["Gorodok_RAAS_v1", "Fallujah_AAS_v1", "Mutaha_RAAS_v1"] },
+      "steps": [
+        { "maps": ["Mestia", "Kokan", "Harju"], "modes": ["AAS", "RAAS", "Invasion"] },
+        { "layers": ["Narva_RAAS_v1", "Harju_RAAS_v1|RGF+Armored|+Mechanized"] }
+      ]
+    }
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `timezone` | Required, e.g. `Europe/Berlin`. All times in the file are in this time zone, not in the server's. |
+| `schedule[].days` | Days and ranges, comma-separated: `mon-fri`, `sat,sun`, `fri-mon`. Missing: every day. |
+| `schedule[].from` | Start, `HH:MM`. The entry applies until the next one starts, also over midnight and the weekend. |
+| `schedule[].rotation` | Name of a rotation, or `null` for a pause: the normal `LayerVoting.cfg` applies. |
+| `rotations.<name>.steps` | One or more steps. After the last one it starts over. |
+| `rotations.<name>.noRepeat` | Optional. A map or layer played in the last N rounds (0–50, the running round included) is not offered again. Only for steps with `maps`. |
+| `rotations.<name>.afterSeed` | Optional. A step of its own for the vote at the end of a seed round. |
+| step: `layers` | 1–6 layers, exactly these are offered. Exclusions as in `/nextvote set`: `Layer\|Team1\|Team2`. |
+| step: `maps` + `modes` | One random layer per map in one of the modes, at most six maps. If `noRepeat` leaves fewer than two maps, those not played for the longest time come back. |
+
+- **Each start of a schedule entry begins with step 1.** If an entry starts during a round, the list on the server is
+  replaced within a minute; during a vote, right after it.
+- **A step is done when players voted on its list** and the next round runs on one of its layers. Otherwise it stays:
+  after a layer fixed by an admin, an admin's list, a vote from the low players or night file, a game server restart, or
+  if SquadJS was offline at round end.
+- **After a seed round** the vote is on `afterSeed`; the next one is on the step that was waiting. Without `afterSeed`
+  the step is offered right away.
+- `/nextvote set` replaces the list for one vote, then the rotation goes on.
+- **Editing the file:** changes apply within about a minute, the channel gets a confirmation. The step number stays,
+  unless the time or rotation of the running entry changed. A file with errors is rejected as a whole and all errors
+  are listed in the channel; the last valid version stays in force, also after a restart.
+- Every new list is posted in the channel.
+- **Switching it off for good:** clear `rotationPath` and restart SquadJS once *before* you remove the plugin. This
+  brings the normal `LayerVoting.cfg` back. If SquadJS is just down, the last list stays on the server.
+
+Requirements, in addition to those above (`VoteConfig.cfg`):
+
+- **Set `FirstLayer`, best to a seed layer.** If it is empty, the game server starts on the first line of
+  `LayerVoting.cfg`, which is now a layer of the rotation: an empty server would come up on a full-size layer.
+- Leave `LayerOptionsNumber` at 6, so no list is cut.
+- Leave `NightTime` empty and use the schedule instead: at night Squad votes from `LayerVotingNight.cfg`, and the
+  rotation waits.
+- Squad blocks repeated factions and units itself: `FactionSkipRounds`, `FactionSetupSkipRounds`.
+- Turn off the AfterSeedLayer plugin if you use `afterSeed`. It fixes the next layer, so there would be no vote.
+
 ## Behaviour
 
-Everything below about `LayerVoting.cfg` applies to each of these files that exists; all files get the same list and one reload.
+This section is about an admin's list. Everything below about `LayerVoting.cfg` applies to each of these files that
+exists; all files get the same list and one reload. Backup, checked writes and retries work the same for the rotation,
+and where it says that the default list comes back, a running rotation puts its own list there.
 
-- **A list applies to exactly one vote.** Afterwards (when the next round starts) the plugin writes the backed-up
+- **An admin's list applies to exactly one vote.** Afterwards (when the next round starts) the plugin writes the backed-up
   `LayerVoting.cfg` back byte for byte.
 - **Backup:** Every `LayerVoting.cfg` the plugin reads that it did not write becomes the new backup, i.e. on first
   start and right before every `set`. Files written by the plugin start with the line
@@ -116,7 +199,7 @@ Everything below about `LayerVoting.cfg` applies to each of these files that exi
   writes back the previous version, sends no reload and retries every 60 s.
 - **If the operator edits the file by hand while a list is active,** their version becomes the backup. So after the
   vote their latest version comes back.
-- **Without an active list the plugin does not touch the file.**
+- **Without an active list or rotation the plugin does not touch the file.**
 - **Lock:** Between round end and the start of the next round the vote runs, and `set` is locked. The lock lifts by
   itself at most 10 minutes after round end. If SquadJS missed the round start, the plugin then checks every 60 s
   whether the next round is running and brings the default list back as soon as it is.
