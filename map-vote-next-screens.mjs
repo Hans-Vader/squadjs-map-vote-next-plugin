@@ -293,6 +293,7 @@ export function newEditor({ config, disk, opened = renderRotation(config), mustS
     step: null, // position of the step being edited, 'seed' = after seed
     pick: null, // fixed layers of the step: a draft of the layer picker
     work: null, // maps and modes of the step: { maps, modes }
+    shown: {}, // maps in the menus on the screen, per size: a missing layer source may come back before the click
     rule: null, // exclusion being put together: { faction, unit }, faction '*' = all
     openedAt: Date.now(),
     touchedAt: Date.now(),
@@ -308,7 +309,8 @@ export const isInUse = (d) => isChanged(d) || d.screen !== 'overview'; // someth
 // After /rotation edit was run again: the draft goes on in the new message, the older one expires.
 export function continueEditor(d) {
   d.token = randomUUID().slice(0, 8);
-  d.notice = `Your draft from <t:${Math.floor(d.openedAt / 1000)}:t>. Cancel starts over from the file.`;
+  const first = d.screen === (d.upload ? 'save' : 'overview');
+  d.notice = `Your draft from <t:${Math.floor(d.openedAt / 1000)}:t>. Cancel${first ? '' : ' on the first screen'} starts over from the file.`;
 }
 
 // ---- rotation editor: screens ----
@@ -316,7 +318,8 @@ export function continueEditor(d) {
 const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
 // Text from the file, safe for one line of a message.
 export const oneLine = (text, max = 300) => {
-  const line = String(text).replace(/[\s`]+/g, ' ').trim() || '(no name)';
+  const raw = String(text).replace(/[\s`]+/g, ' ').trim();
+  const line = /[^\s\p{Cc}\p{DI}\u2800]/u.test(raw) ? raw : '(no name)'; // Discord refuses labels without anything to see
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 };
 
@@ -361,9 +364,10 @@ function tryChange(d, ctx, path, change) {
 const errorLines = (errors) => (errors.length ? ['❌ Cannot be saved yet:', ...errors.map((e) => `• ${oneLine(e)}`)] : []);
 const go = (d, screen) => void Object.assign(d, { screen, page: 0 });
 
-// A menu over the draft's own lists, with pages. Values are positions: names from the file can be anything.
-function listMenu(d, action, placeholder, texts, { first = [], what, chosen } = {}) {
-  const options = texts.map((text, i) => ({ label: oneLine(text, 100), value: String(i) }));
+// A menu with pages. Values are positions, names from the file can be anything; byName is for lists that do not belong
+// to the draft, they can change between display and click.
+function listMenu(d, action, placeholder, texts, { first = [], what, chosen, byName = false } = {}) {
+  const options = texts.map((text, i) => ({ label: oneLine(text, 100), value: byName ? text : String(i) }));
   const page = pageOf(options, d.page, 25 - first.length);
   const shown = [...first, ...page.list];
   const elsewhere = shown.some((o) => o.value === chosen) ? undefined : options.find((o) => o.value === chosen);
@@ -666,6 +670,7 @@ const SCREENS = {
         if (!known.length) continue;
         const page = pageOf(known, d.page);
         more ||= page.more;
+        d.shown[bucket] = page.list;
         rows.push(row(select(d, `maps:${bucket}`, `${BUCKET_LABELS[bucket]} (${known.length})`, page.list.map(option), { many: true, chosen: maps })));
       }
       rows.push(row(select(d, 'modes', 'Modes', pageOf(layerNames(index).modes, 0).list.map(option), { many: true, chosen: modes })));
@@ -688,7 +693,7 @@ const SCREENS = {
       };
     },
     on: {
-      maps: (d, { arg, input, ctx }) => void (d.work.maps = chooseFrom(pageOf(mapsBySize(ctx.index)[arg], d.page).list, d.work.maps, input)),
+      maps: (d, { arg, input }) => void (d.work.maps = chooseFrom(d.shown[arg], d.work.maps, input)),
       modes: (d, { input, ctx }) => void (d.work.modes = chooseFrom(pageOf(layerNames(ctx.index).modes, 0).list, d.work.modes, input)),
       mapsdone: (d) => setStep(d, d.work),
       back: (d) => go(d, 'step')
@@ -700,12 +705,16 @@ const SCREENS = {
       const { units } = layerNames(index);
       const { exclude } = rotationOf(d);
       const { faction, unit } = d.rule;
-      const factions = factionsOf(units);
       const rule = sideText(d.rule); // null = no faction yet, undefined = a unit is missing
       const hint = rule === undefined ? 'Pick a unit.' : exclude.includes(rule) ? 'Already excluded.' : '';
       const own = faction === null ? [] : faction === '*' ? [...new Set([...units.values()].flat())] : [WHOLE, ...units.get(faction)];
-      const chosen = faction === null ? undefined : faction === '*' ? ALL : String(factions.indexOf(faction));
-      const { menu, more } = listMenu(d, 'rulef', 'Faction', factions, { first: [{ label: 'All factions', value: ALL }], what: 'factions', chosen });
+      const chosen = faction === null ? undefined : faction === '*' ? ALL : faction;
+      const { menu, more } = listMenu(d, 'rulef', 'Faction', factionsOf(units), {
+        first: [{ label: 'All factions', value: ALL }],
+        what: 'factions',
+        chosen,
+        byName: true
+      });
       const rules = listMenu(d, 'rulerm', 'Remove a rule', exclude, { what: 'rules' });
       const unitOptions = own.map((u) => ({ label: u === WHOLE ? 'Whole faction' : u, value: u }));
       return {
@@ -728,8 +737,7 @@ const SCREENS = {
       };
     },
     on: {
-      rulef: (d, { input: [value], ctx }) =>
-        void (d.rule = { faction: value === ALL ? '*' : factionsOf(layerNames(ctx.index).units)[value], unit: null }),
+      rulef: (d, { input: [value] }) => void (d.rule = { faction: value === ALL ? '*' : value, unit: null }),
       ruleu: (d, { input: [value] }) => void (d.rule.unit = value === WHOLE ? null : value),
       ruleadd(d) {
         rotationOf(d).exclude.push(sideText(d.rule));
@@ -761,7 +769,7 @@ const SCREENS = {
       const buttons = (disabled) => [
         row(
           button(d, 'savenow', 'Save now', { style: 3, disabled }),
-          ...(d.notice ? [button(d, 'mydraft', 'Download my draft')] : []), // saving failed
+          ...(d.notice.startsWith('❌') ? [button(d, 'mydraft', 'Download my draft')] : []), // saving failed
           ...leave
         )
       ];

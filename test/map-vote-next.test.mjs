@@ -2160,6 +2160,7 @@ test('LayerVoting.cfg half restored when SquadJS dies: the backup survives', asy
 // ---- rotation editor ----
 
 // Discord refuses a message that breaks one of these limits.
+const visible = (text) => /[^\s\p{Cc}\p{DI}\u2800]/u.test(text); // Discord refuses labels without anything to see
 function assertDiscord({ content, components = [], files = [] }) {
   assert.ok(content.length > 0 && content.length <= 2000, `content has ${content.length} characters`);
   assert.ok(components.length <= 5, `${components.length} rows`);
@@ -2170,14 +2171,14 @@ function assertDiscord({ content, components = [], files = [] }) {
       assert.ok(c.custom_id.length <= 100 && !seen.has(c.custom_id), `custom ID ${c.custom_id}`);
       seen.add(c.custom_id);
       if (c.type === 2) {
-        assert.ok(c.label.trim() && c.label.length <= 80, `button "${c.label}"`);
+        assert.ok(visible(c.label) && c.label.length <= 80, `button "${c.label}"`);
         continue;
       }
       assert.equal(parts.length, 1, 'a menu fills its row');
       assert.ok(c.placeholder.length <= 150, c.placeholder);
       assert.ok(c.options.length >= 1 && c.options.length <= 25, `${c.options.length} options`);
       assert.equal(new Set(c.options.map((o) => o.value)).size, c.options.length, 'values are unique');
-      for (const o of c.options) assert.ok(o.label.trim() && o.label.length <= 100 && o.value && o.value.length <= 100, JSON.stringify(o));
+      for (const o of c.options) assert.ok(visible(o.label) && o.label.length <= 100 && o.value && o.value.length <= 100, JSON.stringify(o));
       assert.ok((c.max_values ?? 1) <= c.options.length && (c.min_values ?? 1) <= (c.max_values ?? 1));
       assert.ok(c.options.filter((o) => o.default).length <= (c.max_values ?? 1), 'chosen');
     }
@@ -2597,7 +2598,7 @@ test('editor: no repeat comes from an input window', async (t) => {
 
 test('editor: awkward names from a file made by hand', async (t) => {
   const steps = '{ "steps": [{ "layers": ["Narva_RAAS_v1"] }] }';
-  const names = ['', ' ', 'x'.repeat(150), '`a`\n@everyone', '__proto__', '10', 'constructor'];
+  const names = ['', ' ', 'x'.repeat(150), '`a`\n@everyone', '__proto__', '10', 'constructor', '\u200B', '\u3164\u2800'];
   const file = `{ "timezone": "UTC", "schedule": [${names.map((n, i) => `{ "from": "1${i}:00", "rotation": ${JSON.stringify(n)} }`)}],
     "rotations": { ${names.map((n) => `${JSON.stringify(n)}: ${steps}`)} } }`;
   const { env, ed } = await editorOn(t, file);
@@ -2750,6 +2751,17 @@ test('editor: choices on other pages of the map menu stay', async (t) => {
   assert.deepEqual(steps()[0].maps, ['M02', 'M01', 'M29']);
 });
 
+test('editor: maps chosen on another page stay, also if more were loaded meanwhile', async (t) => {
+  const file = { timezone: 'UTC', schedule: [], rotations: { big: { steps: [{ maps: ['M25', 'M30'], modes: ['AAS'] }] } } };
+  const { env, ed } = await rotationScreen(t, 'big', file, { layersJson: BIG });
+  await ed.press('step', '0');
+  await ed.press('stepedit');
+  await ed.press('more'); // M26-M30
+  env.plugin.layers = buildLayerIndex([[...BIG.Maps, { ...BIG.Maps[0], rawName: 'A00_AAS_v1', mapName: 'A00' }]]); // now M25-M30
+  await ed.press('maps:medium', 'M29', 'M30');
+  assert.match(ed.text, /^Maps: M25, M30, M29$/m);
+});
+
 test('editor: steps move up and down and can be removed', async (t) => {
   const { ed, steps } = await rotationScreen(t, 'evening');
   const [first, second] = steps();
@@ -2830,6 +2842,28 @@ test('editor: exclusions with more than 24 factions', async (t) => {
   await ed.choose('ruleu', 'Armored');
   await ed.press('ruleadd');
   assert.deepEqual(draftOf(env).rotations.big.exclude, ['F40+Armored']);
+});
+
+test('editor: a click on a faction means that faction, also if more were loaded meanwhile', async (t) => {
+  const { env, ed } = await rotationScreen(t, 'evening');
+  await ed.press('exclusions');
+  env.plugin.layers = buildLayerIndex([[...ROT.Maps, layerOf('Kokan_AAS_v9', 'AAA')]]); // a missing source is back
+  await ed.choose('rulef', 'CAF');
+  await ed.press('ruleadd');
+  assert.deepEqual(draftOf(env).rotations.evening.exclude, ['CAF']);
+});
+
+test('editor: going on with a draft names only buttons that are there', async (t) => {
+  const { env, ed } = await editorOn(t);
+  redraft(env, rotationFile({ timezone: 'Europe/Berlin' }));
+  await ed.command('edit');
+  assert.match(ed.text, /^Your draft from <t:\d+:t>\. Cancel starts over from the file\.\n/);
+  await ed.press('save');
+  await ed.command('edit');
+  assert.match(ed.text, /^Your draft from <t:\d+:t>\. Cancel on the first screen starts over from the file\.\n/);
+  assert.equal(ed.part('mydraft'), undefined); // nothing failed
+  await ed.press('back');
+  assert.ok(ed.part('cancel'));
 });
 
 test('diffRotation: one line per setting, schedule entry and step', () => {

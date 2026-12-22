@@ -80,9 +80,10 @@ Layer sources must use the SquadLayerList format: `Maps[]` with `rawName` and `f
 `availableOnTeams`. The plugin skips entries without these fields; factions without a team count for no team.
 Units come from `types` plus `CombinedArms` when `defaultUnit` is a CombinedArms unit.
 
-Sources are loaded once at startup and kept in memory. A source that failed is retried at most every 60 s on the
-next `/nextvote set` (in the background, unless no source loaded at all). At most 10 sources are used; duplicates
-are dropped. A source larger than 32 MB is rejected.
+Sources are loaded once at startup and kept in memory. A source that failed is retried at most every 60 s: on the next
+`/nextvote set` or `/rotation` command, and with a [rotation](#rotation) also on its own about every minute. This
+happens in the background, unless no source loaded at all. At most 10 sources are used; duplicates are dropped. A
+source larger than 32 MB is rejected.
 
 ## Commands
 
@@ -94,11 +95,12 @@ are dropped. A source larger than 32 MB is rejected.
     only changes the draft; the server gets it with *Set*. To drop the whole list use `/nextvote reset`.
   - **Add, screen 1:** maps in three menus by size – Small (< 3 km), Medium (3–4.5 km), Large (≥ 4.5 km); a
     map's size is its largest layer – then the layer of that map (e.g. `RAAS v1`). Training, Fireteam, Jensen's
-    Range and Tutorial layers are not offered. *Add layer* takes the layer as is with *Add*, without screen 2;
-    *Add with exclusions* goes on with *Next*.
+    Range and Tutorial layers are not offered. With more than 25 maps of one size, *More maps* shows the next ones.
+    *Add layer* takes the layer as is with *Add*, without screen 2; *Add with exclusions* goes on with *Next*.
   - **Add with exclusions, screen 2:** per team a faction menu (*No exclusion*, *All factions*, or a
     faction) and a unit menu. A faction alone excludes it (`CAF`), a faction with a unit excludes only that unit
     (`CAF+Armored`), *All factions* with a unit excludes that unit for every faction of the team (`+Armored`).
+    With more than 23 factions, *More factions* shows the next ones.
     Squad's file only knows exclusions, so this cannot force a faction or unit. Exclude for both teams or neither:
     an exclusion for one team alone is not supported.
 
