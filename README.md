@@ -133,6 +133,7 @@ A JSON file says what is up for vote. A **schedule** picks a **rotation** by wee
       ]
     },
     "evening": {
+      "exclude": ["MEI", "CAF+Armored", "+AirAssault"],
       "noRepeat": { "map": 4, "layer": 10 },
       "afterSeed": { "layers": ["Gorodok_RAAS_v1", "Fallujah_AAS_v1", "Mutaha_RAAS_v1"] },
       "steps": [
@@ -151,6 +152,7 @@ A JSON file says what is up for vote. A **schedule** picks a **rotation** by wee
 | `schedule[].from` | Start, `HH:MM`. The entry applies until the next one starts, also over midnight and the weekend. |
 | `schedule[].rotation` | Name of a rotation, or `null` for a pause: the normal `LayerVoting.cfg` applies. |
 | `rotations.<name>.steps` | One or more steps. After the last one it starts over. |
+| `rotations.<name>.exclude` | Optional. `Faction`, `Faction+Unit` or `+Unit` (that unit for every faction). Not offered to either team while the rotation is in force. |
 | `rotations.<name>.noRepeat` | Optional. A map or layer played in the last N rounds (0–50, the running round included) is not offered again. Only for steps with `maps`. |
 | `rotations.<name>.afterSeed` | Optional. A step of its own for the vote at the end of a seed round. |
 | step: `layers` | 1–6 layers, exactly these are offered. Exclusions as in `/nextvote set`: `Layer\|Team1\|Team2`. |
@@ -163,7 +165,13 @@ A JSON file says what is up for vote. A **schedule** picks a **rotation** by wee
   if SquadJS was offline at round end, or if the step's list did not reach the server in time.
 - **After a seed round** the vote is on `afterSeed`; the next one is on the step that was waiting. Without `afterSeed`
   the step is offered right away.
-- `/nextvote set` replaces the list for one vote, then the rotation goes on.
+- `/nextvote set` replaces the list for one vote, then the rotation goes on. Its `exclude` also applies to that vote.
+- **`exclude`** is written to `ExcludedFactions.cfg` in the folder of `layerVotingPath`, below your own entries, which
+  stay in force. When the rotation ends, your file comes back byte for byte. To change your own entries meanwhile,
+  upload the whole file **without** the plugin's first line; edits below that line are overwritten. If the server has no
+  such file, it is not created, and the channel is told that the exclusions do not apply.
+- Squad checks `ExcludedFactions.cfg` for every kind of layer change: `AdminSetNextLayer` and AfterSeedLayer cannot use
+  an excluded faction either.
 - **Editing the file:** changes apply within about a minute, the channel gets a confirmation. The step number stays,
   unless the time or rotation of the running entry changed. A file with errors is rejected as a whole and all errors
   are listed in the channel; the last valid version stays in force, also after a restart.

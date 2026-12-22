@@ -34,7 +34,7 @@ function isTimeZone(name) {
 }
 
 // Returns { config, errors }; config is null as soon as there is one error.
-// Config = { timezone, schedule: [{ days, from, minutes, rotation }], rotations: Map<name, { noRepeat, afterSeed, steps }> }
+// Config = { timezone, schedule: [{ days, from, minutes, rotation }], rotations: Map<name, { exclude, noRepeat, afterSeed, steps }> }
 // Step   = { layers } | { maps, modes }, spelled as in the layer index
 export function parseRotation(text, { index, validateEntries }) {
   const errors = [];
@@ -68,6 +68,20 @@ export function parseRotation(text, { index, validateEntries }) {
   const maps = [...new Set(pickable.map((layer) => layer.mapName))];
   const modes = [...new Set(pickable.map((layer) => layer.gamemode).filter(Boolean))];
 
+  const units = new Map(); // faction → its units on any layer
+  for (const layer of index.values()) {
+    for (const [faction, own] of Object.entries(layer.units)) units.set(faction, [...new Set([...(units.get(faction) ?? []), ...own])]);
+  }
+  // Faction, Faction+Unit or +Unit, as Squad's ExcludedFactions.cfg wants it
+  const parseRule = (path, rule) => {
+    const [f, u, extra] = rule.split('+').map((part) => part.trim());
+    if (extra !== undefined || !(f || u)) return fail(path, `"${rule}" must be Faction, Faction+Unit or +Unit`);
+    const [faction] = f ? canonical(path, 'faction', [f], [...units.keys()]) : [''];
+    if (faction === undefined || u === undefined) return faction;
+    const [unit] = canonical(path, 'unit', [u], faction ? units.get(faction) : [...new Set([...units.values()].flat())]);
+    return `${faction}+${unit}`;
+  };
+
   const parseStep = (path, step) => {
     if (!isObject(step)) return fail(path, 'must be an object');
     knownKeys(path, step, ['layers', 'maps', 'modes']);
@@ -95,7 +109,11 @@ export function parseRotation(text, { index, validateEntries }) {
 
   const parseRules = (path, rotation) => {
     if (!isObject(rotation)) return fail(path, 'must be an object');
-    knownKeys(path, rotation, ['noRepeat', 'afterSeed', 'steps']);
+    knownKeys(path, rotation, ['exclude', 'noRepeat', 'afterSeed', 'steps']);
+    const rules = rotation.exclude ?? [];
+    const listed = Array.isArray(rules) && rules.every((rule) => typeof rule === 'string');
+    if (!listed) fail(`${path}.exclude`, 'must be a list of factions and units');
+    const exclude = listed ? [...new Set(rules.map((rule) => parseRule(`${path}.exclude`, rule)))] : [];
     const noRepeat = { map: 0, layer: 0 };
     if (rotation.noRepeat !== undefined) {
       if (isObject(rotation.noRepeat)) {
@@ -109,7 +127,7 @@ export function parseRotation(text, { index, validateEntries }) {
     }
     const afterSeed = rotation.afterSeed === undefined ? null : parseStep(`${path}.afterSeed`, rotation.afterSeed);
     if (!Array.isArray(rotation.steps) || !rotation.steps.length) return fail(`${path}.steps`, 'must be a list with at least one step');
-    return { noRepeat, afterSeed, steps: rotation.steps.map((step, i) => parseStep(`${path}.steps[${i}]`, step)) };
+    return { exclude, noRepeat, afterSeed, steps: rotation.steps.map((step, i) => parseStep(`${path}.steps[${i}]`, step)) };
   };
 
   knownKeys('', file, ['timezone', 'schedule', 'rotations']);

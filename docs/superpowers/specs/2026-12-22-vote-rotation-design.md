@@ -205,7 +205,10 @@ The round history for `noRepeat` is kept in the state row. Rounds that SquadJS m
 - **Layer source unreachable at start:** a stored list stays in force for its vote. After that, or without one, the
   default list applies until the source answers; the channel is told both times.
 
-## To be tested on a real server before `exclude` is built
+## To be tested on a real server
+
+**[decided 2026-12-22]** `exclude` is built without waiting for this test, on the assumption that steps 1 to 3 work.
+If one fails on the live server, the consequences below apply.
 
 The wiki does not say whether `AdminReloadServerConfig` re-reads `ExcludedFactions.cfg`; a hosting guide recommends a
 restart. On a test server, in the middle of a round in which CAF plays:
@@ -220,7 +223,7 @@ restart. On a test server, in the middle of a round in which CAF plays:
 - **2 fails:** the file cannot be used without a restart. Then stop and ask the operator. The only alternative is one
   exclusion per team, written behind each layer.
 
-Everything else does not depend on this, so `exclude` is built last.
+Everything else does not depend on this.
 
 ## Requirements and known limits (README)
 
