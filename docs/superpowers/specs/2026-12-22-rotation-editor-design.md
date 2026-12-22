@@ -27,8 +27,7 @@ overwritten unnoticed.
 
 - Controlling the running rotation: jumping to a step, skipping, pausing for a while. A pause that is planned is a
   schedule entry with *Pause*. **[call]**
-- Renaming or copying a rotation, and more than 25 schedule entries or steps per rotation: download, edit, upload.
-  **[call]**
+- Renaming or copying a rotation: download, edit, upload. **[call]**
 - Changing plugin options (`rotationPath`, channel, roles) or Squad's own files.
 - A history of versions beyond what is posted in the channel.
 
@@ -81,8 +80,8 @@ instance without `rotationPath` may still be asked; it answers `No rotation here
 Every screen is the same private message, updated in place. Discord allows five rows per message and 25 options per
 menu. Vanilla Squad stays below that (11 maps per size, 17 factions, 8 modes); with the supermod source there are 30
 medium maps and 75 factions. Such menus get pages: a button `[More maps]` or `[More factions]` appears only when it is
-needed, and choices on other pages stay. That includes the layer screen shared with `/nextvote set`. **[call]** `[ ]` is
-a button, `▾` a menu.
+needed, and choices on other pages stay. That includes the layer screen shared with `/nextvote set`, and the menus of
+schedule entries, rotations and steps, so their number is not limited. **[call]** `[ ]` is a button, `▾` a menu.
 
 **Overview**
 

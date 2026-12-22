@@ -2472,3 +2472,187 @@ test('editor: a click on an outdated screen changes nothing', async (t) => {
   await ed.press('cancel');
   assert.equal(ed.text, 'Cancelled.');
 });
+
+const chosen = (menu) => menu.options.filter((o) => o.default).map((o) => o.value);
+// Opens the editor on a rotation file, at 17:00 on a Tuesday.
+async function editorOn(t, rotation = rotationFile(), over = {}) {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { rotation, ...over });
+  t.after(() => env.plugin.unmount());
+  return { env, ed: await edit(env) };
+}
+
+test('editor: schedule entries', async (t) => {
+  const { env, ed } = await editorOn(t);
+  await ed.press('schedule');
+  assert.match(ed.text, /1\. daily 10:00 → day\n2\. daily 16:00 → evening/);
+  await ed.press('entryadd');
+  assert.equal(ed.part('entrydone').disabled, true); // rotation and hour are open
+  assert.equal(ed.part('entryrm'), undefined); // nothing to remove yet
+  await ed.press('days', '1', '2', '3', '0');
+  assert.deepEqual(chosen(ed.part('days')), ['1', '2', '3', '0']); // Monday first
+  await ed.press('rot', '1');
+  await ed.press('hour', '20');
+  await ed.press('minute', '35');
+  await ed.press('days');
+  assert.equal(ed.part('entrydone').disabled, true); // no day
+  await ed.press('days', '1', '2', '3');
+  await ed.press('entrydone');
+  assert.deepEqual(draftOf(env).schedule[2], { days: 'mon-wed', from: '20:35', rotation: 'evening' });
+
+  await ed.press('entry', '2'); // change it into a pause
+  assert.deepEqual([chosen(ed.part('rot')), chosen(ed.part('hour')), chosen(ed.part('minute'))], [['1'], ['20'], ['35']]);
+  await ed.press('rot', 'pause');
+  await ed.press('back');
+  assert.equal(draftOf(env).schedule[2].rotation, 'evening'); // Back drops it
+  await ed.press('entry', '2');
+  await ed.press('rot', 'pause');
+  await ed.press('entrydone');
+  assert.equal(draftOf(env).schedule[2].rotation, null);
+  await ed.press('entry', '2');
+  await ed.press('entryrm');
+  assert.deepEqual(draftOf(env), rotationFile());
+
+  await ed.press('entry', '0'); // the same time twice
+  await ed.press('hour', '16');
+  await ed.press('entrydone');
+  await ed.press('back');
+  assert.match(ed.text, /❌ Cannot be saved yet:\n• schedule\[1\]: another entry has the same day and time/);
+  assert.equal(ed.part('save').disabled, true);
+});
+
+test('editor: opening a schedule entry never changes it', async (t) => {
+  const file = rotationFile({ schedule: [{ days: 'sat,sun', from: '09:07', rotation: 'day' }, { from: '02:00', rotation: null }] });
+  const { env, ed } = await editorOn(t, file);
+  await ed.press('schedule');
+  for (const i of ['0', '1']) {
+    await ed.press('entry', i);
+    if (i === '0') assert.deepEqual([ed.part('minute').options.length, chosen(ed.part('minute'))], [13, ['07']]);
+    if (i === '1') assert.deepEqual(chosen(ed.part('rot')), ['pause']);
+    await ed.press('entrydone');
+  }
+  assert.deepEqual(draftOf(env), file);
+});
+
+test('editor: add and delete rotations', async (t) => {
+  const { env, ed } = await editorOn(t);
+  await ed.press('rotations');
+  assert.match(ed.text, /1\. day \(1 step\)\n2\. evening \(2 steps\)/);
+  for (const [name, reason] of [['  ', /1 to 40/], ['x'.repeat(41), /1 to 40/], [' day ', /already/]]) {
+    await ed.press('nameask');
+    await ed.type({ name });
+    assert.match(ed.text, reason);
+  }
+  assert.equal(env.plugin.editors.get('u1').config.rotations.size, 2);
+  await ed.press('nameask');
+  await ed.type({ name: ' weekend ' });
+  assert.match(ed.text, /weekend/);
+  assert.match(ed.text, /not in the schedule/i);
+  assert.deepEqual(draftOf(env).rotations.weekend, { steps: [] });
+  await ed.press('back');
+  await ed.press('back');
+  assert.match(ed.text, /rotations\.weekend\.steps: must be a list with at least one step/);
+  await ed.press('rotations');
+  await ed.press('rotation', '2');
+  await ed.press('drop');
+  assert.match(ed.text, /Delete .*weekend/);
+  await ed.press('dropno');
+  assert.ok('weekend' in draftOf(env).rotations);
+  await ed.press('drop');
+  await ed.press('dropyes');
+  assert.deepEqual(draftOf(env), rotationFile());
+  await ed.press('rotation', '1'); // evening is in the schedule
+  assert.match(ed.text, /daily 16:00/);
+  await ed.press('drop');
+  assert.match(ed.text, /❌ .*daily 16:00/);
+  assert.equal(ed.part('dropyes'), undefined);
+  assert.deepEqual(draftOf(env), rotationFile());
+});
+
+test('editor: no repeat comes from an input window', async (t) => {
+  const { env, ed } = await editorOn(t);
+  await ed.press('rotations');
+  await ed.press('rotation', '1');
+  assert.match(ed.text, /No repeat: off/);
+  const set = async (fields) => {
+    await ed.press('repeat');
+    await ed.type(fields);
+    return draftOf(env).rotations.evening.noRepeat;
+  };
+  assert.deepEqual(await set({ map: '4', layer: '' }), { map: 4 });
+  assert.match(ed.text, /No repeat: map 4 rounds/);
+  for (const bad of ['abc', '51', '-1', '1.5']) {
+    assert.deepEqual(await set({ layer: bad }), { map: 4 }, bad);
+    assert.match(ed.text, /❌ rotations\.evening\.noRepeat\.layer: must be a whole number from 0 to 50/);
+  }
+  assert.deepEqual(await set({ layer: ' 1 ' }), { map: 4, layer: 1 }); // the other field still holds its value
+  assert.match(ed.text, /map 4 rounds, layer 1 round$/m);
+  assert.equal(await set({ map: '0', layer: '0' }), undefined);
+});
+
+test('editor: awkward names from a file made by hand', async (t) => {
+  const steps = '{ "steps": [{ "layers": ["Narva_RAAS_v1"] }] }';
+  const names = ['', ' ', 'x'.repeat(150), '`a`\n@everyone', '__proto__', '10', 'constructor'];
+  const file = `{ "timezone": "UTC", "schedule": [${names.map((n, i) => `{ "from": "1${i}:00", "rotation": ${JSON.stringify(n)} }`)}],
+    "rotations": { ${names.map((n) => `${JSON.stringify(n)}: ${steps}`)} } }`;
+  const { env, ed } = await editorOn(t, file);
+  assert.doesNotMatch(ed.text, /❌/);
+  await ed.press('rotations');
+  for (const i of names.keys()) {
+    await ed.press('rotation', String(i));
+    await ed.press('drop'); // refused, it is in the schedule
+    assert.match(ed.text, /❌/);
+    await ed.press('repeat');
+    await ed.type({ map: '2' });
+    await ed.press('back');
+  }
+  await ed.press('back');
+  await ed.press('schedule');
+  for (const i of names.keys()) {
+    await ed.press('entry', String(i));
+    await ed.press('entrydone');
+  }
+  const { config, errors } = parse(editorText(env.plugin.editors.get('u1')));
+  assert.deepEqual(errors, []);
+  assert.deepEqual([...config.rotations.keys()].sort(), [...names].sort());
+  assert.deepEqual(config.schedule.map((e) => e.rotation), names);
+  assert.ok([...config.rotations.values()].every((r) => r.noRepeat.map === 2));
+});
+
+test('editor: more than 25 entries, rotations and steps', async (t) => {
+  const many = [...Array(30).keys()];
+  const steps = many.map((i) => ({ layers: [i % 2 ? 'Narva_RAAS_v1' : 'Harju_RAAS_v1'] }));
+  const file = {
+    timezone: 'UTC',
+    schedule: many.map((i) => ({ from: `${nn(i % 24)}:${i < 24 ? '00' : '30'}`, rotation: `r${i}` })),
+    rotations: Object.fromEntries(many.map((i) => [`r${i}`, { steps: i ? steps.slice(0, 1) : steps }]))
+  };
+  const { env, ed } = await editorOn(t, file);
+  await ed.press('schedule');
+  assert.equal(ed.part('entry').options.length, 25);
+  await ed.press('entry', '24'); // 00:30 → r24, its rotation is on the second page
+  assert.match(ed.part('rot').placeholder, /r24/);
+  await ed.press('entrydone');
+  assert.deepEqual(draftOf(env), file);
+  await ed.press('more');
+  assert.deepEqual(ed.part('entry').options.map((o) => o.value), ['25', '26', '27', '28', '29']);
+  await ed.press('entry', '28');
+  await ed.press('hour', '23');
+  await ed.press('minute', '55');
+  assert.deepEqual(ed.part('rot').options.map((o) => o.value), ['pause', ...many.slice(0, 24).map(String)]);
+  await ed.press('more');
+  assert.deepEqual(chosen(ed.part('rot')), ['28']);
+  await ed.press('rot', '29');
+  await ed.press('entrydone');
+  Object.assign(file.schedule[28], { from: '23:55', rotation: 'r29' });
+  assert.deepEqual(draftOf(env), file); // all 30 are still there
+  await ed.press('back');
+  await ed.press('rotations');
+  await ed.press('more');
+  await ed.press('rotation', '29');
+  assert.match(ed.text, /r29/);
+  await ed.press('back');
+  await ed.press('rotation', '0');
+  await ed.press('more');
+  assert.equal(ed.part('step').options.at(-1).value, '29');
+});

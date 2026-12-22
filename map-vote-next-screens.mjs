@@ -3,7 +3,7 @@
 // Ends in .mjs on purpose: SquadJS imports every *.js in plugins/ as a plugin.
 import { randomUUID } from 'node:crypto';
 
-import { entryText, renderRotation } from './map-vote-next-rotation.mjs';
+import { DAYS, entryText, HISTORY_MAX, renderRotation, repeatText, stepText, WEEKDAYS } from './map-vote-next-rotation.mjs';
 
 const NONE = '__none';
 const ALL = '__all';
@@ -282,6 +282,9 @@ export function newEditor({ config, disk, opened = renderRotation(config), mustS
     banner, // first line of the overview
     notice: '', // shown once
     screen: 'overview',
+    page: 0, // of the screen's long menu
+    entry: null, // schedule entry being edited: { at, days, hour, minute, rotation }, at = its position
+    name: null, // rotation being edited
     openedAt: Date.now(),
     touchedAt: Date.now(),
     busy: false
@@ -324,6 +327,20 @@ function tryChange(d, ctx, path, change) {
   else d.config = config;
 }
 
+const go = (d, screen) => void Object.assign(d, { screen, page: 0 });
+
+// A menu over the draft's own lists, with pages. Values are positions: names from the file can be anything.
+function listMenu(d, action, placeholder, texts, { first = [], what, ...rest } = {}) {
+  const options = texts.map((text, i) => ({ label: oneLine(text, 100), value: String(i) }));
+  const page = pageOf(options, d.page, 25 - first.length);
+  return { menu: row(select(d, action, placeholder, [...first, ...page.list], rest)), more: page.more ? [button(d, 'more', `More ${what}`)] : [] };
+}
+
+const names = (d) => [...d.config.rotations.keys()];
+const entriesOf = (d, name) => d.config.schedule.filter((entry) => entry.rotation === name).map((entry) => oneLine(entryText(entry)));
+const numberedLines = (texts) => texts.map((text, i) => `${i + 1}. ${oneLine(text)}`);
+const twoDigits = (n) => String(n).padStart(2, '0');
+
 // Each screen: `view` returns { lines, rows, foot }, foot = lines that must not be cut off; `on` holds what its buttons
 // and menus do. They change the draft, or return { modal }, { close: last message } or { run: name of a plugin action }.
 const SCREENS = {
@@ -364,7 +381,168 @@ const SCREENS = {
     on: {
       zone: (d) => ask(d, 'zoneset', 'Time zone', [{ key: 'zone', label: 'All times are in this zone', value: d.config.timezone, max_length: 60 }]),
       zoneset: (d, { input, ctx }) => tryChange(d, ctx, 'timezone', (config) => (config.timezone = input.getTextInputValue('zone').trim())),
-      cancel: () => ({ close: 'Cancelled.' })
+      cancel: () => ({ close: 'Cancelled.' }),
+      schedule: (d) => go(d, 'schedule'),
+      rotations: (d) => go(d, 'rotations')
+    }
+  },
+
+  schedule: {
+    view(d) {
+      const texts = d.config.schedule.map(entryText);
+      const { menu, more } = listMenu(d, 'entry', 'Entry to change', texts, { what: 'entries' });
+      return {
+        lines: ['**Schedule** – each entry applies until the next one starts', ...(texts.length ? numberedLines(texts) : ['No entries yet.'])],
+        rows: [menu, row(button(d, 'entryadd', 'Add entry', { style: 1 }), ...more, button(d, 'back', 'Back'))]
+      };
+    },
+    on: {
+      entry(d, { input: [at] }) {
+        const { days, from, rotation } = d.config.schedule[at];
+        d.entry = { at: Number(at), days, hour: from.slice(0, 2), minute: from.slice(3), rotation };
+        go(d, 'entry');
+      },
+      entryadd(d) {
+        d.entry = { at: d.config.schedule.length, days: WEEKDAYS, hour: null, minute: '00', rotation: undefined };
+        go(d, 'entry');
+      },
+      back: (d) => go(d, 'overview')
+    }
+  },
+
+  entry: {
+    view(d) {
+      const { at, days, hour, minute, rotation } = d.entry;
+      const ready = days.length && hour !== null && rotation !== undefined;
+      const chosen = rotation === null ? 'pause' : String(names(d).indexOf(rotation));
+      const first = [{ label: 'Pause (default list)', value: 'pause' }];
+      const placeholder = typeof rotation === 'string' ? `Rotation: ${oneLine(rotation, 100)}` : 'Rotation';
+      const { menu, more } = listMenu(d, 'rot', placeholder, names(d), { first, what: 'rotations', chosen });
+      const time = (n, step) => Array.from({ length: n / step }, (_, i) => twoDigits(i * step));
+      const minutes = [...new Set([...time(60, 5), minute])].sort(); // a minute from the file stays possible
+      const options = (values, label) => values.map((value) => ({ label: label(value), value: String(value) }));
+      return {
+        lines: ['**Schedule entry**', ready ? oneLine(entryText({ days, from: `${hour}:${minute}`, rotation })) : 'Pick days, rotation and time.'],
+        rows: [
+          row(select(d, 'days', 'Days', options(WEEKDAYS, (day) => DAYS[day]), { many: true, chosen: days.map(String) })),
+          menu,
+          row(select(d, 'hour', 'Hour', options(time(24, 1), (h) => `${h}:…`), { chosen: hour })),
+          row(select(d, 'minute', 'Minute', options(minutes, (m) => `…:${m}`), { chosen: minute })),
+          row(
+            button(d, 'entrydone', 'Done', { style: 1, disabled: !ready }),
+            ...(at < d.config.schedule.length ? [button(d, 'entryrm', 'Remove', { style: 4 })] : []),
+            ...more,
+            button(d, 'back', 'Back')
+          )
+        ]
+      };
+    },
+    on: {
+      days: (d, { input }) => void (d.entry.days = input.map(Number)),
+      rot: (d, { input: [value] }) => void (d.entry.rotation = value === 'pause' ? null : names(d)[value]),
+      hour: (d, { input: [value] }) => void (d.entry.hour = value),
+      minute: (d, { input: [value] }) => void (d.entry.minute = value),
+      entrydone(d) {
+        const { at, days, hour, minute, rotation } = d.entry;
+        d.config.schedule[at] = { days, from: `${hour}:${minute}`, rotation };
+        go(d, 'schedule');
+      },
+      entryrm(d) {
+        d.config.schedule.splice(d.entry.at, 1);
+        go(d, 'schedule');
+      },
+      back: (d) => go(d, 'schedule')
+    }
+  },
+
+  rotations: {
+    view(d) {
+      const texts = [...d.config.rotations].map(([name, { steps }]) => `${oneLine(name)} (${count(steps.length, 'step')})`);
+      const { menu, more } = listMenu(d, 'rotation', 'Rotation to change', names(d), { what: 'rotations' });
+      return {
+        lines: ['**Rotations**', ...(texts.length ? numberedLines(texts) : ['None yet.'])],
+        rows: [menu, row(button(d, 'nameask', 'Add rotation', { style: 1 }), ...more, button(d, 'back', 'Back'))]
+      };
+    },
+    on: {
+      rotation(d, { input: [at] }) {
+        d.name = names(d)[at];
+        go(d, 'rotation');
+      },
+      nameask: (d) => ask(d, 'nameset', 'New rotation', [{ key: 'name', label: 'Name', max_length: 40 }]),
+      nameset(d, { input }) {
+        const name = input.getTextInputValue('name').trim();
+        if (!name || name.length > 40) d.notice = '❌ The name must have 1 to 40 characters.';
+        else if (d.config.rotations.has(name)) d.notice = `❌ "${oneLine(name)}" already exists.`;
+        else {
+          d.config.rotations.set(name, { exclude: [], noRepeat: { map: 0, layer: 0 }, afterSeed: null, steps: [] });
+          d.name = name;
+          go(d, 'rotation');
+        }
+      },
+      back: (d) => go(d, 'overview')
+    }
+  },
+
+  rotation: {
+    view(d) {
+      const { exclude, noRepeat, afterSeed, steps } = d.config.rotations.get(d.name);
+      const used = entriesOf(d, d.name);
+      const texts = steps.map(stepText);
+      const { menu, more } = listMenu(d, 'step', 'Step to change', texts.map((text, i) => `${i + 1}. ${text}`), { what: 'steps' });
+      return {
+        lines: [
+          `**${oneLine(d.name)}** (${used.length ? oneLine(`in the schedule: ${used.join(', ')}`) : 'not in the schedule yet'})`,
+          `Excluded: ${oneLine(exclude.join(', ') || 'nothing', 600)}`,
+          `No repeat: ${repeatText(noRepeat) || 'off'}`,
+          `After seed: ${afterSeed ? oneLine(stepText(afterSeed)) : 'no step of its own'}`,
+          ...(texts.length ? numberedLines(texts) : ['No steps yet, at least one is needed.'])
+        ],
+        rows: [
+          menu,
+          row(
+            button(d, 'stepadd', 'Add step', { style: 1 }),
+            button(d, 'seed', 'After seed'),
+            button(d, 'exclusions', 'Exclusions'),
+            button(d, 'repeat', 'No repeat'),
+            ...more
+          ),
+          row(button(d, 'drop', 'Delete rotation', { style: 4 }), button(d, 'back', 'Back'))
+        ]
+      };
+    },
+    on: {
+      repeat(d) {
+        const field = (key) => ({ key, label: `Same ${key} not again for … rounds (0–${HISTORY_MAX})`, value: String(d.config.rotations.get(d.name).noRepeat[key]), max_length: 5, required: false });
+        return ask(d, 'repeatset', 'No repeat', [field('map'), field('layer')]);
+      },
+      repeatset(d, { input, ctx }) {
+        const rounds = (key) => {
+          const text = input.getTextInputValue(key).trim() || '0';
+          return /^\d+$/.test(text) ? Number(text) : text; // text that is no number is for the file's rules to refuse
+        };
+        tryChange(d, ctx, `rotations.${d.name}.noRepeat`, (config) => (config.rotations.get(d.name).noRepeat = { map: rounds('map'), layer: rounds('layer') }));
+      },
+      drop(d) {
+        const used = entriesOf(d, d.name);
+        if (used.length) d.notice = oneLine(`❌ Still in the schedule: ${used.join(', ')}`);
+        else go(d, 'drop');
+      },
+      back: (d) => go(d, 'rotations')
+    }
+  },
+
+  drop: {
+    view: (d) => ({
+      lines: [`Delete the rotation ${oneLine(d.name)}?`],
+      rows: [row(button(d, 'dropyes', 'Yes, delete', { style: 4 }), button(d, 'dropno', 'No'))]
+    }),
+    on: {
+      dropyes(d) {
+        d.config.rotations.delete(d.name);
+        go(d, 'rotations');
+      },
+      dropno: (d) => go(d, 'rotation')
     }
   }
 };
@@ -383,7 +561,7 @@ export function editorView(d, ctx) {
 // A click or a filled in window. input: values of the menu or fields of the window. An action the current screen
 // does not have changes nothing.
 export function editorClick(d, action, arg, input, ctx) {
-  const act = SCREENS[d.screen].on[action];
+  const act = action === 'more' ? () => void d.page++ : SCREENS[d.screen].on[action];
   if (!act) return undefined;
   d.notice = '';
   const result = act(d, { arg, input, ctx }) || undefined;

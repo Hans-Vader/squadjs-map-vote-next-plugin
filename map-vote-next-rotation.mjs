@@ -1,7 +1,7 @@
 // Rotation file of MapVoteNext: parse, write, schedule, draw. No I/O.
 // Ends in .mjs on purpose: SquadJS imports every *.js in plugins/ as a plugin.
 
-const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+export const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 const MAX_LAYERS = 6;
 export const HISTORY_MAX = 50; // rounds kept for noRepeat
 
@@ -175,7 +175,7 @@ export function parseRotation(text, { index, validateEntries }) {
   return done({ timezone: file.timezone, schedule, rotations });
 }
 
-const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0]; // Monday first
+export const WEEKDAYS = [1, 2, 3, 4, 5, 6, 0]; // Monday first
 
 // [1, 2, 3, 4, 5] → 'mon-fri', [6, 0] → 'sat,sun'
 function daysText(days) {
@@ -191,6 +191,13 @@ function daysText(days) {
 // In words, for Discord: 'mon-fri 10:00 → day', 'Narva_RAAS_v1, Harju_RAAS_v1', 'Mestia, Kokan · AAS, RAAS'
 export const entryText = ({ days, from, rotation }) => `${days.length === 7 ? 'daily' : daysText(days)} ${from} → ${rotation ?? 'pause'}`;
 export const stepText = (step) => (step.layers ? step.layers.join(', ') : `${step.maps.join(', ')} · ${step.modes.join(', ')}`);
+
+// 'map 4 rounds, layer 1 round'; empty = no repeat block
+export const repeatText = (noRepeat) =>
+  Object.entries(noRepeat)
+    .filter(([, rounds]) => rounds)
+    .map(([what, rounds]) => `${what} ${rounds} round${rounds === 1 ? '' : 's'}`)
+    .join(', ');
 
 // JSON on one line, with the spaces a person would put.
 function inline(x) {
