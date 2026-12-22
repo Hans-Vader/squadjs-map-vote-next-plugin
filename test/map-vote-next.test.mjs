@@ -1600,3 +1600,34 @@ test('rotation: a vote across a schedule change counts for the old rotation, the
   assert.equal(stepOf(env), 0);
   assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
 });
+
+// ---- rotation: after a seed round ----
+
+const SEEDING = 'Current level is Harju, layer is Harju_Seed_v1, factions CAF RGF';
+const withSeed = (afterSeed) => rotationFile({ rotations: { ...rotationFile().rotations, evening: { ...rotationFile().rotations.evening, noRepeat: { map: 1 }, afterSeed } } });
+
+test('after seed: own vote, then the waiting step', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { rotation: withSeed({ layers: ['Skorpo_RAAS_v1', 'Narva_RAAS_v1'] }), currentMap: SEEDING });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), listFile('Skorpo_RAAS_v1', 'Narva_RAAS_v1'));
+  assert.match(env.channel.sent.at(-1), /Next vote \(evening, after seed\)/);
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Skorpo_RAAS_v1');
+  assert.equal(stepOf(env), 0);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.match(env.channel.sent.at(-1), /Next vote \(evening, step 1\/2\)/);
+});
+
+test('after seed: another seed round keeps it, maps follow noRepeat, no afterSeed means the step', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { rotation: withSeed({ maps: ['Mestia', 'Kokan', 'Harju'], modes: ['AAS'] }), currentMap: SEEDING });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), listFile('Mestia_AAS_v1', 'Kokan_AAS_v1')); // seeding on Harju right now
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Gorodok_Seed_v1'); // low players pool; not in the index
+  assert.equal(env.file(), listFile('Mestia_AAS_v1', 'Kokan_AAS_v1'));
+  const plain = await rotEnv(EVE, { currentMap: SEEDING });
+  t.after(() => plain.plugin.unmount());
+  assert.equal(plain.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+});

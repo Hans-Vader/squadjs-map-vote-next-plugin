@@ -1134,14 +1134,22 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   // What the rotation wants up for vote. Reads only the state, so it also works before the file could be parsed.
   target() {
-    const draw = this.state.rotation?.draw;
-    return draw ? { kind: 'step', entries: draw } : null;
+    const r = this.state.rotation;
+    if (r?.seedDraw && this.inSeedRound()) return { kind: 'seed', entries: r.seedDraw };
+    return r?.draw ? { kind: 'step', entries: r.draw } : null;
   }
 
-  // 'evening, step 2/4', or null while no rotation is in force.
-  rotationLabel() {
+  // The running round is on a seed layer; mod layers the source does not know are told by their name.
+  inSeedRound() {
+    const layer = this.state.history?.[0]?.layer ?? '';
+    return this.layers.get(layer.toLowerCase())?.gamemode === 'Seed' || /_seed_/i.test(layer);
+  }
+
+  // 'evening, step 2/4' or 'evening, after seed'; null while no rotation is in force.
+  rotationLabel(kind = 'step') {
     const r = this.state.rotation;
-    return r?.draw ? `${r.name}, step ${r.step + 1}/${r.steps}` : null;
+    if (!r?.draw) return null;
+    return kind === 'seed' ? `${r.name}, after seed` : `${r.name}, step ${r.step + 1}/${r.steps}`;
   }
 
   // Follows the clock and the file. Runs every minute and after each round change, always in the queue.
@@ -1170,7 +1178,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Returns false if nothing can be said yet because layers are missing; the list on the server stays then.
   async loadRotationFile() {
     const file = this.options.rotationPath;
-    const r = (this.state.rotation ??= { raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, draw: null, live: null, posted: null, ended: null });
+    const r = (this.state.rotation ??= { raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, draw: null, seedKey: null, seedDraw: null, live: null, posted: null, ended: null });
     const text = await fs.promises.readFile(file, 'utf8').catch((err) => err);
     const seen = String(text);
     if (this.rotationSeen?.text === seen && this.rotationSeen.layers === this.layers) return this.rotationSeen.ready;
@@ -1245,12 +1253,15 @@ export default class MapVoteNext extends DiscordBasePlugin {
     history.length = Math.min(history.length, HISTORY_MAX);
 
     if (ended?.kind && r.live?.entries.some((entry) => entry.split('|')[0].toLowerCase() === layer.toLowerCase())) {
-      Object.assign(r, { step: r.step + 1, draw: null, posted: null });
-      return;
+      if (ended.kind === 'seed') r.seedDraw = null; // not a step: the waiting one comes next
+      else Object.assign(r, { step: r.step + 1, draw: null });
+      r.posted = null;
     }
     const rotation = this.rotation?.rotations.get(r.name);
     const blocked = (step, draw) => step?.maps && draw && hitsRepeat(draw, history[0], { index: this.layers, noRepeat: rotation.noRepeat });
-    if (blocked(rotation?.steps[r.step], r.draw)) r.draw = null; // drawn anew, the repeat block wins
+    // drawn anew, the repeat block wins
+    if (blocked(rotation?.steps[r.step], r.draw)) r.draw = null;
+    if (blocked(rotation?.afterSeed, r.seedDraw)) r.seedDraw = null;
   }
 
   // Works out the step and its list. Changes only the state.
@@ -1259,21 +1270,25 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const entry = this.rotation && activeEntry(this.rotation, Date.now());
     const key = entry?.key ?? null;
     if (r.entry !== key) {
-      Object.assign(r, { entry: key, name: entry?.rotation ?? null, step: 0, draw: null, posted: null }); // an entry starts
+      Object.assign(r, { entry: key, name: entry?.rotation ?? null, step: 0, draw: null, seedDraw: null, posted: null }); // an entry starts
     }
     const rotation = r.name === null ? null : this.rotation.rotations.get(r.name);
     if (!rotation) {
-      r.draw = null;
+      r.draw = r.seedDraw = null;
       return;
     }
     r.steps = rotation.steps.length;
     if (r.step >= r.steps) r.step = 0; // after the last step, or the file got shorter
-    const step = rotation.steps[r.step];
-    const stepKey = JSON.stringify(step);
-    if (!r.draw || r.stepKey !== stepKey) {
-      r.stepKey = stepKey;
-      r.draw = drawStep(step, { index: this.layers, history: this.state.history ?? [], noRepeat: rotation.noRepeat });
-    }
+    // a list is kept until it was voted on or its definition in the file changed
+    const renew = (step, key, draw) => {
+      const definition = JSON.stringify(step);
+      if (r[draw] && r[key] === definition) return;
+      r[key] = definition;
+      r[draw] = drawStep(step, { index: this.layers, history: this.state.history ?? [], noRepeat: rotation.noRepeat });
+    };
+    renew(rotation.steps[r.step], 'stepKey', 'draw');
+    if (!rotation.afterSeed) r.seedDraw = null;
+    else if (this.inSeedRound()) renew(rotation.afterSeed, 'seedKey', 'seedDraw');
   }
 
   // Puts the list on the server and announces it once it is there.
@@ -1286,7 +1301,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const posted = target && JSON.stringify(target);
     if (r.posted === posted) return;
     r.posted = posted;
-    if (target) await this.notify([`🗳️ Next vote (${this.rotationLabel()}):`, ...numbered(target.entries)].join('\n'));
+    if (target) await this.notify([`🗳️ Next vote (${this.rotationLabel(target.kind)}):`, ...numbered(target.entries)].join('\n'));
   }
 
   // Remembers whose list the vote is on; roundStarted() decides with it.
@@ -1316,7 +1331,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
   // rotationPath was cleared: give the operator's files back.
   async dropRotation() {
-    this.state.rotation.draw = null;
+    this.state.rotation.draw = this.state.rotation.seedDraw = null;
     if (!(await this.runSync())) return; // retried; the next start gets here again
     this.state.rotation = null;
     await this.saveSafe();
