@@ -1272,3 +1272,39 @@ test('activeEntry: latest start wins, across midnight, weekend and time zones', 
   assert.equal(at(cfg([{ from: '02:30', rotation: 'day' }], 'Europe/Berlin'), '2027-03-28T01:00:00Z').key, '2027-03-28 02:30 day');
   assert.equal(at(cfg([]), '2026-12-22T12:00:00Z'), null);
 });
+
+const played = (...layers) => layers.map((layer) => ({ layer, map: layer.split('_')[0], at: 0 }));
+const draw = (step, layers = [], noRepeat = {}, random = () => 0) =>
+  drawStep(step, { index: RIDX, history: played(...layers), noRepeat: { map: 0, layer: 0, ...noRepeat }, random });
+const THREE = { maps: ['Mestia', 'Kokan', 'Harju'], modes: ['AAS', 'RAAS'] };
+const mapsOf = (list) => list.map((l) => l.split('_')[0]);
+
+test('drawStep: fixed layers stay as written, maps get one layer of an allowed mode', () => {
+  assert.deepEqual(draw({ layers: ['Kokan_AAS_v1'] }, ['Kokan_AAS_v1'], { map: 4, layer: 4 }), ['Kokan_AAS_v1']);
+  assert.deepEqual(draw(THREE), ['Mestia_AAS_v1', 'Kokan_AAS_v1', 'Harju_AAS_v1']);
+  assert.deepEqual(draw(THREE, [], {}, () => 0.99), ['Mestia_RAAS_v1', 'Kokan_RAAS_v1', 'Harju_RAAS_v1']);
+  const seven = buildLayerIndex([[...'ABCDEFG'].map((m) => ({ rawName: `${m}_AAS_v1`, mapName: m, gamemode: 'AAS' }))]);
+  const list = drawStep({ maps: [...'ABCDEFG'], modes: ['AAS'] }, { index: seven, history: [], noRepeat: { map: 0, layer: 0 } });
+  assert.equal(new Set(list).size, 6);
+});
+
+test('drawStep: noRepeat blocks maps and layers, the round in progress counts', () => {
+  assert.deepEqual(mapsOf(draw(THREE, ['Kokan_AAS_v1'], { map: 1 })), ['Mestia', 'Harju']);
+  assert.deepEqual(mapsOf(draw(THREE, ['Narva_RAAS_v1', 'Kokan_AAS_v1'], { map: 1 })), ['Mestia', 'Kokan', 'Harju']); // 2 rounds ago
+  assert.ok(draw(THREE, ['Kokan_AAS_v1'], { layer: 5 }).includes('Kokan_RAAS_v1')); // other layer of the map
+  assert.deepEqual(mapsOf(draw(THREE, ['Kokan_AAS_v1', 'Kokan_RAAS_v1'], { layer: 5 })), ['Mestia', 'Harju']); // none left
+});
+
+test('drawStep: with fewer than two maps left, the longest unplayed come back', () => {
+  assert.deepEqual(mapsOf(draw(THREE, ['Harju_AAS_v1', 'Kokan_AAS_v1', 'Mestia_AAS_v1'], { map: 5 })), ['Mestia', 'Kokan']);
+  assert.deepEqual(mapsOf(draw(THREE, ['Harju_AAS_v1', 'Kokan_AAS_v1'], { map: 5 })), ['Mestia', 'Kokan']);
+  assert.deepEqual(mapsOf(draw({ maps: ['Narva'], modes: ['RAAS'] }, ['Narva_RAAS_v1'], { map: 5, layer: 5 })), ['Narva']);
+});
+
+test('hitsRepeat: only what noRepeat covers', () => {
+  const hit = (last, noRepeat) => hitsRepeat(['Kokan_AAS_v1', 'Harju_AAS_v1'], played(last)[0], { index: RIDX, noRepeat });
+  assert.equal(hit('Kokan_RAAS_v1', { map: 1, layer: 0 }), true);
+  assert.equal(hit('Kokan_RAAS_v1', { map: 0, layer: 1 }), false);
+  assert.equal(hit('Kokan_AAS_v1', { map: 0, layer: 1 }), true);
+  assert.equal(hit('Narva_RAAS_v1', { map: 9, layer: 9 }), false);
+});

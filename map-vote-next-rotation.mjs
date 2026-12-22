@@ -196,3 +196,43 @@ export function activeEntry(config, now) {
     next: { day: dayName[0].toUpperCase() + dayName.slice(1), from: next.entry.from, rotation: next.entry.rotation }
   };
 }
+
+const pick = (list, random) => list[Math.floor(random() * list.length)];
+const lower = (list) => new Set(list.map((name) => name.toLowerCase()));
+
+// The vote list of a step. `history` holds the rounds { layer, map }, newest (the one in progress) first.
+export function drawStep(step, { index, history, noRepeat, random = Math.random }) {
+  if (step.layers) return [...step.layers];
+  const recentMaps = new Set(history.slice(0, noRepeat.map).map((round) => round.map));
+  const recentLayers = lower(history.slice(0, noRepeat.layer).map((round) => round.layer));
+  const fresh = (layer) => !recentLayers.has(layer.rawName.toLowerCase());
+  const candidates = step.maps.map((map) => {
+    const layers = [...index.values()].filter((l) => l.pickable && l.mapName === map && step.modes.includes(l.gamemode));
+    const lastPlayed = history.findIndex((round) => round.map === map); // position = rounds ago, -1 = not in the history
+    return { map, layers, blocked: recentMaps.has(map) || !layers.some(fresh), age: lastPlayed < 0 ? Infinity : lastPlayed };
+  });
+
+  const chosen = candidates.filter((c) => !c.blocked);
+  // a vote needs two options: the maps not played for the longest time come back
+  const back = candidates.filter((c) => c.blocked).sort((a, b) => b.age - a.age);
+  while (chosen.length < 2 && back.length) chosen.push(back.shift());
+  while (chosen.length > MAX_LAYERS) chosen.splice(Math.floor(random() * chosen.length), 1);
+
+  return candidates
+    .filter((c) => chosen.includes(c))
+    .map(({ layers }) => {
+      const free = layers.some(fresh) ? layers.filter(fresh) : layers;
+      // mode first, so a map with many Invasion layers is not Invasion most of the time
+      const mode = pick(step.modes.filter((m) => free.some((l) => l.gamemode === m)), random);
+      return pick(free.filter((l) => l.gamemode === mode), random).rawName;
+    });
+}
+
+// Does the round just played block an entry of this draw?
+export function hitsRepeat(draw, last, { index, noRepeat }) {
+  return draw.some(
+    (layer) =>
+      (noRepeat.layer > 0 && layer.toLowerCase() === last.layer.toLowerCase()) ||
+      (noRepeat.map > 0 && index.get(layer.toLowerCase())?.mapName === last.map)
+  );
+}
