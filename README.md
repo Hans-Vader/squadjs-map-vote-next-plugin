@@ -49,9 +49,9 @@ Based on the proof of concept [BudMuecke/POCMapvoteNEXT](https://github.com/BudM
 
 ## Installation
 
-Copy **both** `map-vote-next.js` and `map-vote-next-rotation.mjs` to `squad-server/plugins/`. Do not rename the second
-one: SquadJS loads every `.js` file in that folder as a plugin and would crash on it, hence `.mjs`. Then add the plugin
-to `config.json`:
+Copy **all three** files, `map-vote-next.js`, `map-vote-next-rotation.mjs` and `map-vote-next-screens.mjs`, to
+`squad-server/plugins/`, also when you update. Do not rename the `.mjs` files: SquadJS loads every `.js` file in that
+folder as a plugin and would crash on them. Then add the plugin to `config.json`:
 
 ```json
 {

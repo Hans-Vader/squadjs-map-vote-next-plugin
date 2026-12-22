@@ -59,12 +59,13 @@ put(
   verbose() {}
 }`
 );
-for (const f of ['map-vote-next.js', 'map-vote-next-rotation.mjs']) fs.copyFileSync(path.join(ROOT, f), path.join(TMP, 'plugins', f));
+for (const f of ['map-vote-next.js', 'map-vote-next-rotation.mjs', 'map-vote-next-screens.mjs']) fs.copyFileSync(path.join(ROOT, f), path.join(TMP, 'plugins', f));
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
 const { parseRotation, activeEntry, drawStep, hitsRepeat } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, renderExclusions, ownExclusions, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView } = mod;
+const { sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView, pickerStep } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-screens.mjs')));
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, renderExclusions, ownExclusions, isMarked, sameRound, noBackupReason, parseSizeKm } = mod;
 
 const LAYERS = {
   Maps: [
@@ -278,6 +279,61 @@ test('excludeView labels every option with its team', () => {
       assert.ok(menu.options.every((o) => o.label.startsWith(`Team ${team}: `)), `${menu.custom_id}: ${menu.options.map((o) => o.label)}`);
     }
   }
+});
+
+// 30 medium maps M01…M30 and a small one, each with one layer and 40 factions F01…F40
+const nn = (i) => String(i).padStart(2, '0');
+const BIG = {
+  Maps: [...Array.from({ length: 30 }, (_, i) => `M${nn(i + 1)}`), 'Tiny'].map((map) => ({
+    rawName: `${map}_AAS_v1`,
+    mapName: map,
+    gamemode: 'AAS',
+    layerVersion: 'v1',
+    mapSize: map === 'Tiny' ? '1x1 km' : '4x4 km',
+    factions: Array.from({ length: 40 }, (_, i) => ({ factionId: `F${nn(i + 1)}`, defaultUnit: 'X_CombinedArms', types: ['Armored'], availableOnTeams: [1, 2] }))
+  }))
+};
+
+test('layerView: more than 25 maps of a size get pages', () => {
+  const idx = buildLayerIndex([BIG.Maps]);
+  const d = newDraft();
+  pickerStep(d, 'add');
+  const names = (view, menu) => find(view, menu).options.map((o) => o.value);
+  let v = layerView(d, idx);
+  assert.equal(names(v, ':map:medium').length, 25);
+  assert.equal(find(v, ':more').label, 'More maps');
+  assert.equal(pickerStep(d, 'more'), true);
+  v = layerView(d, idx);
+  assert.deepEqual(names(v, ':map:medium:1'), ['M26', 'M27', 'M28', 'M29', 'M30']); // own ID, or Discord keeps the old choice
+  assert.deepEqual(names(v, ':map:small'), ['Tiny']);
+  pickerStep(d, 'map', 'M30');
+  v = layerView(d, idx);
+  assert.equal(find(v, ':map:medium:1').options.find((o) => o.default).value, 'M30');
+  pickerStep(d, 'more');
+  v = layerView(d, idx);
+  assert.match(find(v, ':map:medium').placeholder, /M30/); // chosen on the other page
+  assert.doesNotMatch(find(v, ':map:small').placeholder, /M30/);
+  assert.equal(find(v, ':layer').options[0].value, 'M30_AAS_v1');
+  assert.equal(find(layerView({ ...newDraft(), view: 'layer' }, IDX), ':more'), undefined); // nothing to page
+});
+
+test('excludeView: more than 23 factions get pages', () => {
+  const idx = buildLayerIndex([BIG.Maps]);
+  const d = newDraft();
+  for (const [action, value] of [['addex'], ['map', 'M01'], ['layer', 'M01_AAS_v1'], ['next']]) pickerStep(d, action, value);
+  let v = excludeView(d, idx);
+  assert.deepEqual(find(v, ':t1f').options.map((o) => o.value).slice(0, 3), ['__none', '__all', 'F01']);
+  assert.equal(find(v, ':t1f').options.length, 25);
+  assert.equal(find(v, ':more').label, 'More factions');
+  pickerStep(d, 'more');
+  v = excludeView(d, idx);
+  assert.deepEqual(find(v, ':t2f:1').options.map((o) => o.value), ['__none', '__all', ...Array.from({ length: 17 }, (_, i) => `F${i + 24}`)]);
+  pickerStep(d, 't2f', 'F40');
+  pickerStep(d, 'more');
+  v = excludeView(d, idx);
+  assert.match(find(v, ':t2f').placeholder, /F40/);
+  assert.equal(d.ex[2].faction, 'F40');
+  assert.equal(find(excludeView({ ...newDraft(), view: 'exclude', layer: 'Gorodok_RAAS_v1' }, IDX), ':more'), undefined);
 });
 
 test('layer options carry the layer ID, so equal labels stay apart', () => {
