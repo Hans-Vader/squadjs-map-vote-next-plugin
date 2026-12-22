@@ -64,7 +64,7 @@ const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js'
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
 const { parseRotation, activeEntry, drawStep, hitsRepeat } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
-const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, renderExclusions, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView } = mod;
+const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, renderExclusions, ownExclusions, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView } = mod;
 
 const LAYERS = {
   Maps: [
@@ -1796,6 +1796,9 @@ test('rotation: a pause whose reload failed is reloaded later', async (t) => {
 // ---- rotation: exclude ----
 
 const EXCLUDED = '// header\r\n//CAF\r\nMEI'; // no line break at the end
+const block = (eol, ...rules) =>
+  ['// MapVoteNext: rules of the rotation, removed when it ends', ...rules, '// MapVoteNext: end of the rotation rules'].map((line) => line + eol).join('');
+const exclLive = (...rules) => `${EXCLUDED}\r\n${block('\r\n', ...rules)}`;
 const withExclude = (exclude) => rotationFile({ rotations: { ...rotationFile().rotations, evening: { ...rotationFile().rotations.evening, exclude } } });
 
 test('exclude: rules are checked against all layers', () => {
@@ -1809,7 +1812,7 @@ test('exclude: added to the operator\'s rules, stays during a manual list, resto
   const filePath = folderWith({ 'ExcludedFactions.cfg': EXCLUDED });
   const env = await rotEnv(EVE, { filePath, rotation: withExclude(['CAF', '+AirAssault']) });
   t.after(() => env.plugin.unmount());
-  const live = `${MARKER}\r\n${EXCLUDED}\r\nCAF\r\n+AirAssault\r\n`;
+  const live = exclLive('CAF', '+AirAssault');
   assert.equal(sibling(env, 'ExcludedFactions.cfg'), live);
   assert.equal(env.rcon.calls.length, 1); // together with the list
   await setVia(env, ['Harju_AAS_v1']);
@@ -1824,7 +1827,7 @@ test('exclude: an empty file is fine, a missing one is reported and not created'
   clock(t, EVE);
   const empty = await rotEnv(EVE, { filePath: folderWith({ 'ExcludedFactions.cfg': '' }), rotation: withExclude(['CAF']) });
   t.after(() => empty.plugin.unmount());
-  assert.equal(sibling(empty, 'ExcludedFactions.cfg'), `${MARKER}\nCAF\n`);
+  assert.equal(sibling(empty, 'ExcludedFactions.cfg'), block('\n', 'CAF'));
   const none = await rotEnv(EVE, { rotation: withExclude(['CAF']) });
   t.after(() => none.plugin.unmount());
   await tick(none);
@@ -1842,7 +1845,6 @@ test('exclude: without it ExcludedFactions.cfg is not touched', async (t) => {
 });
 
 const exclEnv = (over = {}, exclude = ['CAF']) => rotEnv(EVE, { filePath: folderWith({ 'ExcludedFactions.cfg': EXCLUDED }), rotation: withExclude(exclude), ...over });
-const exclLive = (...rules) => `${MARKER}\r\n${EXCLUDED}\r\n${rules.map((r) => `${r}\r\n`).join('')}`;
 
 test('exclude: the file stays while the list changes; changed rules and hand edits are taken over', async (t) => {
   clock(t, EVE);
@@ -1857,7 +1859,7 @@ test('exclude: the file stays while the list changes; changed rules and hand edi
   assert.equal(stepOf(env), 1);
   fs.writeFileSync(path.join(path.dirname(env.filePath), 'ExcludedFactions.cfg'), '');
   await newGame(env, 'Skorpo_RAAS_v1'); // the operator emptied it, looked at in the next round
-  assert.equal(sibling(env, 'ExcludedFactions.cfg'), `${MARKER}\nRGF\n`);
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), block('\n', 'RGF'));
   setRotation(env, rotationFile());
   await tick(env);
   assert.equal(sibling(env, 'ExcludedFactions.cfg'), '');
@@ -1925,14 +1927,19 @@ test('exclude: status names the rules and says if the file is missing', async (t
   assert.match(await statusOf(env), /\*\*Excluded:\*\* CAF, \+AirAssault$/m);
   const none = await rotEnv(EVE, { rotation: withExclude(['CAF']) });
   t.after(() => none.plugin.unmount());
-  assert.match(await statusOf(none), /\*\*Excluded:\*\* CAF \(does not apply, ExcludedFactions\.cfg not found\)$/m);
+  assert.match(await statusOf(none), /\*\*Excluded:\*\* CAF\n⚠️ ExcludedFactions\.cfg not found at .*, the exclusions do not apply/);
   await setVia(none, ['Harju_AAS_v1']);
   assert.equal(none.row().list.applied, true);
 });
 
-test('renderExclusions keeps bytes, drops a BOM', () => {
-  const latin1 = Buffer.from([0xef, 0xbb, 0xbf, 0x43, 0x41, 0x46, 0x0a, 0x2f, 0x2f, 0xfc]);
-  assert.deepEqual(renderExclusions(['MEI'], latin1), Buffer.concat([Buffer.from(`${MARKER}\nCAF\n//`), Buffer.from([0xfc]), Buffer.from('\nMEI\n')]));
+test('renderExclusions and ownExclusions: bytes stay, whatever is outside the block is the operator\'s', () => {
+  const own = Buffer.from([0xef, 0xbb, 0xbf, 0x43, 0x41, 0x46, 0x0a, 0x2f, 0x2f, 0xfc]); // BOM, latin-1
+  const live = renderExclusions(['MEI'], own);
+  assert.deepEqual(live, Buffer.concat([own, Buffer.from('\n' + block('\n', 'MEI'))]));
+  assert.deepEqual(ownExclusions(live), Buffer.concat([own, Buffer.from('\n')]));
+  assert.equal(ownExclusions(Buffer.concat([live, Buffer.from('USMC\n')])).toString('latin1'), `${own.toString('latin1')}\nUSMC\n`);
+  assert.equal(ownExclusions(live.subarray(0, -30)), null); // half a block: cut off
+  assert.equal(ownExclusions(Buffer.from('')).length, 0);
 });
 
 test('exclude: with the database down the list still changes', async (t) => {
@@ -1944,6 +1951,12 @@ test('exclude: with the database down the list still changes', async (t) => {
   await env.plugin.onRoundEnded();
   await newGame(env, 'Kokan_AAS_v1');
   assert.equal(env.file(), listFile('Harju_RAAS_v1'));
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), exclLive('CAF')); // not safe to write without the database
+  const reloads = env.rcon.calls.length;
+  assert.equal(await retrySync(env), false);
+  assert.equal(env.rcon.calls.length, reloads);
+  env.db.failNext = 0;
+  assert.equal(await retrySync(env), true);
   assert.equal(sibling(env, 'ExcludedFactions.cfg'), exclLive('RGF'));
 });
 
@@ -1957,4 +1970,133 @@ test('exclude: a missing file is reported once, not every round, and used when i
   fs.writeFileSync(path.join(path.dirname(env.filePath), 'ExcludedFactions.cfg'), EXCLUDED);
   await newGame(env, 'Skorpo_RAAS_v1');
   assert.equal(sibling(env, 'ExcludedFactions.cfg'), exclLive('CAF'));
+});
+
+// ---- exclude: review 2026-12-22 ----
+
+const PAUSE = () => rotationFile({ schedule: [{ from: '00:00', rotation: null }] });
+const exclPath = (env) => path.join(path.dirname(env.filePath), 'ExcludedFactions.cfg');
+
+test('exclude: lines the operator adds to the live file stay, the rotation\'s go', async (t) => {
+  clock(t, EVE);
+  const env = await exclEnv();
+  t.after(() => env.plugin.unmount());
+  fs.appendFileSync(exclPath(env), 'USMC\r\n');
+  await newGame(env, 'Skorpo_RAAS_v1');
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), `${EXCLUDED}\r\nUSMC\r\n${block('\r\n', 'CAF')}`);
+  setRotation(env, PAUSE());
+  await tick(env);
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), `${EXCLUDED}\r\nUSMC\r\n`);
+});
+
+test('exclude: file gone for a moment, then back with our block: lists work, no endless reloads, block removed', async (t) => {
+  clock(t, EVE);
+  const env = await exclEnv();
+  t.after(() => env.plugin.unmount());
+  fs.renameSync(exclPath(env), `${exclPath(env)}.away`);
+  await newGame(env, 'Skorpo_RAAS_v1');
+  assert.equal(env.row().excludedBackup, null);
+  fs.renameSync(`${exclPath(env)}.away`, exclPath(env));
+  assert.match(last(await setVia(env, ['Harju_AAS_v1'])), /^Set\.$/);
+  assert.equal(env.row().list.applied, true);
+  const reloads = env.rcon.calls.length;
+  await tick(env);
+  assert.equal(await retrySync(env), true);
+  assert.equal(env.rcon.calls.length, reloads);
+  setRotation(env, PAUSE());
+  await tick(env);
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), `${EXCLUDED}\r\n`);
+});
+
+test('exclude: a block nobody remembers (state lost) is removed at start', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { filePath: folderWith({ 'ExcludedFactions.cfg': exclLive('CAF') }) });
+  t.after(() => env.plugin.unmount());
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), `${EXCLUDED}\r\n`);
+  assert.equal(env.row().excludedBackup, null);
+});
+
+test('exclude: half a block without a backup is reported once and does not block lists', async (t) => {
+  clock(t, EVE);
+  const half = exclLive('CAF').slice(0, -20);
+  const env = await rotEnv(EVE, { filePath: folderWith({ 'ExcludedFactions.cfg': half }), rotation: withExclude(['CAF']) });
+  t.after(() => env.plugin.unmount());
+  await setVia(env, ['Harju_AAS_v1']);
+  assert.equal(env.row().list.applied, true);
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Harju_AAS_v1');
+  assert.equal(env.row().list, null);
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), half);
+  assert.equal(env.channel.sent.filter((m) => /ExcludedFactions\.cfg.*half of the plugin's block/.test(m)).length, 1);
+  const reloads = env.rcon.calls.length;
+  await tick(env);
+  assert.equal(env.rcon.calls.length, reloads);
+});
+
+test('exclude: database down, write fails, restart: the operator\'s file survives', async (t) => {
+  clock(t, EVE);
+  const first = await exclEnv();
+  const state = first.row();
+  Object.assign(first.db, { failNext: Infinity, failMsg: 'disk full' });
+  const put = first.plugin.transport;
+  first.plugin.transport = (ops) => {
+    if (!/writeFile/.test(ops.fs)) return put.call(first.plugin, ops);
+    fs.writeFileSync(exclPath(first), ''); // the disk is full: truncated, nothing written
+    throw new Error('ENOSPC');
+  };
+  setRotation(first, rotationFile()); // no exclusions any more, same list
+  await tick(first);
+  await first.plugin.unmount();
+  const env = await rotEnv(EVE, { filePath: first.filePath, file: first.file(), state });
+  t.after(() => env.plugin.unmount());
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), EXCLUDED);
+});
+
+test('exclude: a dropped backup that could not be saved does not hold back the next list', async (t) => {
+  clock(t, EVE);
+  const env = await exclEnv();
+  t.after(() => env.plugin.unmount());
+  setRotation(env, rotationFile());
+  const { save } = env.plugin;
+  let saves = 0;
+  env.plugin.save = function () { // the note before the write is stored, then the database is gone
+    if (saves++) Object.assign(env.db, { failNext: Infinity, failMsg: 'disk full' });
+    return save.call(this);
+  };
+  await tick(env);
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), EXCLUDED);
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.equal(env.file(), listFile('Harju_RAAS_v1'));
+});
+
+test('exclude: a write that was finished before a crash leaves no trace', async (t) => {
+  clock(t, EVE);
+  const first = await exclEnv();
+  const state = { ...first.row(), torn: { excludedBackup: true } }; // killed between the write and the last save
+  await first.plugin.unmount();
+  const env = await rotEnv(EVE, { filePath: first.filePath, file: first.file(), state, rotation: withExclude(['CAF']) });
+  t.after(() => env.plugin.unmount());
+  fs.writeFileSync(exclPath(env), '// header\r\n'); // the operator removes lines at the end
+  await newGame(env, 'Skorpo_RAAS_v1');
+  assert.equal(sibling(env, 'ExcludedFactions.cfg'), `// header\r\n${block('\r\n', 'CAF')}`);
+});
+
+test('LayerVoting.cfg half restored when SquadJS dies: the backup survives', async (t) => {
+  clock(t, EVE);
+  const first = await rotEnv(EVE);
+  const put = first.plugin.transport;
+  let state;
+  first.plugin.transport = (ops) => {
+    if (!/writeFile/.test(ops.fs)) return put.call(first.plugin, ops);
+    state ??= first.row(); // what the database holds at the moment of the crash
+    throw new Error('killed');
+  };
+  setRotation(first, PAUSE());
+  await tick(first);
+  await first.plugin.unmount();
+  const env = await rotEnv(EVE, { filePath: first.filePath, file: ORIGINAL.slice(0, 20), state, rotation: PAUSE() });
+  t.after(() => env.plugin.unmount());
+  assert.equal(env.file(), ORIGINAL);
+  assert.equal(backupText(env), ORIGINAL);
 });

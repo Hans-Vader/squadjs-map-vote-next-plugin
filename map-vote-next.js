@@ -11,6 +11,9 @@ import { activeEntry, drawStep, hitsRepeat, HISTORY_MAX, parseRotation } from '.
 const { DataTypes } = Sequelize;
 
 export const MARKER = '// MapVoteNext: written by SquadJS plugin, restored after the next vote';
+// around the rotation's rules in ExcludedFactions.cfg; everything outside belongs to the operator
+const RULES_BEGIN = '// MapVoteNext: rules of the rotation, removed when it ends';
+const RULES_END = '// MapVoteNext: end of the rotation rules';
 
 const ROUND_TOLERANCE = 5 * 60e3; // matchStartTime = now - PLAYTIME jitters per poll
 const STALE_AFTER = 2.5 * 3600e3;
@@ -216,12 +219,23 @@ export function renderList(entries, backup) {
   return Buffer.from([MARKER, ...entries].map((line) => line + eol).join(''));
 }
 
-// ExcludedFactions.cfg: the operator's content byte for byte (a BOM would end up mid-file), then our rules.
-export function renderExclusions(rules, backup) {
-  const own = backup.subarray(0, 3).equals(Buffer.from('\uFEFF')) ? backup.subarray(3) : backup;
+// ExcludedFactions.cfg: the operator's content byte for byte, then our rules as a block.
+export function renderExclusions(rules, own) {
   const eol = own.includes('\r\n') ? '\r\n' : '\n';
   const gap = own.length && !own.toString().endsWith('\n') ? eol : '';
-  return Buffer.concat([Buffer.from(MARKER + eol), own, Buffer.from(gap + rules.map((rule) => rule + eol).join(''))]);
+  return Buffer.concat([own, Buffer.from(gap + [RULES_BEGIN, ...rules, RULES_END].map((line) => line + eol).join(''))]);
+}
+
+// The operator's part of ExcludedFactions.cfg; null = half a block, e.g. a write that was cut off.
+export function ownExclusions(buf) {
+  for (;;) {
+    const begin = buf.indexOf(RULES_BEGIN);
+    const end = buf.indexOf(RULES_END);
+    if (begin < 0 && end < 0) return buf;
+    if (begin < 0 || end < begin) return null;
+    const next = buf.indexOf('\n', end);
+    buf = Buffer.concat([buf.subarray(0, begin), next < 0 ? Buffer.alloc(0) : buf.subarray(next + 1)]);
+  }
 }
 
 export function isMarked(buf) {
@@ -471,7 +485,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.rotationNews = false; // a new version was accepted, the channel does not know yet
     this.rotationTimer = null;
     this.roundKnown = false; // the running round is in state.history
-    this.excludedMissing = false; // ExcludedFactions.cfg is needed but not there, the channel knows
+    this.excludedProblem = null; // with ExcludedFactions.cfg, as told to the channel
     this.recheck = true; // new start or round: see whether the rotation's list is still in the file
     this.layers = new Map();
     this.sources = [...new Set([].concat(this.options.layerSources ?? []))];
@@ -936,11 +950,13 @@ export default class MapVoteNext extends DiscordBasePlugin {
   }
 
   // The files the plugin writes, all in the folder of layerVotingPath; `key` is the state field of the file's backup.
-  // ExcludedFactions.cfg is only looked at while a rotation excludes something, or until it is restored.
+  // ExcludedFactions.cfg: while a rotation excludes something and until it is restored; with a rotation also once per
+  // round, in case our block is still in there although the state does not know.
   files() {
     const main = this.options.layerVotingPath;
     const dir = main.slice(0, main.search(/[^/\\]*$/)); // keeps the trailing / or \
-    const excluding = this.state.rotation?.exclude || this.state.excludedBackup;
+    const { rotation, excludedBackup } = this.state;
+    const excluding = excludedBackup || (rotation && (rotation.exclude || this.recheck));
     return FILES.filter((f) => !f.exclusions || excluding).map((f) => ({ ...f, path: f.optional ? dir + f.name : main }));
   }
 
@@ -994,11 +1010,6 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // A failed write may leave a cut-off copy; `torn` remembers that (also across restarts) for looksTruncated().
   async writeFile(f, buf) {
     const file = f.path;
-    if (f.exclusions) {
-      // An empty file is a valid version of the operator's here, so a crash halfway must be told apart from it.
-      (this.state.torn ??= {})[f.key] = true;
-      await this.saveSafe();
-    }
     try {
       await this.transport({
         sftp: (c) => c.put(buf, file),
@@ -1015,6 +1026,21 @@ export default class MapVoteNext extends DiscordBasePlugin {
       throw err;
     }
     delete this.state.torn?.[f.key];
+  }
+
+  // The database should know about a write before it starts: a file cut off by a crash would pass for the operator's
+  // otherwise (see looksTruncated). false = not noted; ExcludedFactions.cfg, where even an empty file is valid, waits then.
+  async noteWrite(f) {
+    const noted = this.state.torn?.[f.key];
+    (this.state.torn ??= {})[f.key] = true;
+    try {
+      await this.save();
+      return true;
+    } catch (err) {
+      if (!noted) delete this.state.torn[f.key];
+      this.verbose(1, `Saving state failed: ${err.message}`);
+      return false;
+    }
   }
 
   async reload() {
@@ -1036,7 +1062,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
   looksTruncated(f, buf) {
     const text = buf.toString();
     const backup = this.backupBuf(f);
-    if (f.exclusions && !text.trim()) return Boolean(this.state.torn?.[f.key] && backup?.toString().trim());
+    if (f.exclusions) {
+      const cutOff = () => renderExclusions([], backup).subarray(0, buf.length).equals(buf); // before our rules began
+      return ownExclusions(buf) === null || Boolean(this.state.torn?.[f.key] && backup && cutOff());
+    }
     return (
       !text.trim() ||
       MARKER.startsWith(text) ||
@@ -1047,7 +1076,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Every unmarked file we read is the server's real list and becomes the backup, unless it is a failed write.
   takeBackup(f, buf) {
     if (this.looksTruncated(f, buf)) return false;
-    if (!this.state[f.key] || !buf.equals(this.backupBuf(f))) {
+    const backup = this.backupBuf(f);
+    if (f.exclusions) {
+      buf = ownExclusions(buf);
+      if (backup && buf.equals(ownExclusions(renderExclusions([], backup)))) return true; // same but for our line break
+    }
+    if (!backup || !buf.equals(backup)) {
       this.state[f.key] = { b64: buf.toString('base64'), at: Date.now() };
     }
     return true;
@@ -1080,20 +1114,26 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (this.locked() && !force && !list?.done) return;
 
     const exclude = rotation?.exclude ?? null;
-    let missing = null; // ExcludedFactions.cfg is needed but not there
+    let problem = null; // with ExcludedFactions.cfg; it must not block the lists
+    const files = this.files();
     const reads = [];
-    for (const f of this.files()) {
+    for (const f of files) {
       const current = await this.readFile(f);
       if (this.absent(f, current)) {
-        if (f.exclusions && exclude) missing = f;
+        if (f.exclusions && exclude) problem = `${f.name} not found at ${this.fileWhere(f)}, the exclusions do not apply`;
         continue;
       }
+      if (f.exclusions && !exclude && !this.state[f.key] && ownExclusions(current)?.equals(current)) continue; // nothing of ours
       if (current && !isMarked(current)) this.takeBackup(f, current);
+      if (f.exclusions && !this.state[f.key]) {
+        problem = `${f.name} at ${this.fileWhere(f)} has only half of the plugin's block and there is no backup, please repair it by hand`;
+        continue;
+      }
       reads.push({ f, current });
     }
     // A backup must be safe before its file is overwritten, also one whose saving failed earlier.
     const stored = JSON.parse(this.stored);
-    if (FILES.some(({ key }) => !sameJson(this.state[key] ?? null, stored[key] ?? null))) await this.save();
+    if (FILES.some(({ key }) => this.state[key] && !sameJson(this.state[key], stored[key]))) await this.save();
 
     if (target && !this.state.backup) {
       const { f, current } = reads.find((read) => !read.f.optional);
@@ -1102,13 +1142,21 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
     const written = [];
     const unbacked = [];
+    let held = null; // file that has to wait for the database
     for (const { f, current } of reads) {
       const wanted = this.wanted(f);
       if (!wanted) {
         unbacked.push(f.name);
         continue;
       }
-      if (current?.equals(wanted)) continue;
+      if (current?.equals(wanted)) {
+        delete this.state.torn?.[f.key];
+        continue;
+      }
+      if (!(await this.noteWrite(f)) && f.exclusions) { // the lists must go out even without a database
+        held = f.name;
+        continue;
+      }
       const previous = current && !this.looksTruncated(f, current) ? current : this.backupBuf(f);
       if (rotation) rotation.live = rotation.liveExclude = LIVE_UNKNOWN; // until the reload went through
       try {
@@ -1123,19 +1171,20 @@ export default class MapVoteNext extends DiscordBasePlugin {
 
     // A done list reloads even when nothing was written: a reload that failed after the files went back must be retried.
     const listDue = active ? !list.applied : list?.done || !sameJson(rotation?.live, target);
-    if (written.length || force || listDue || !sameJson(rotation?.liveExclude, exclude)) await this.reload();
-    if (rotation) Object.assign(rotation, { live: target, liveExclude: exclude });
-    if (!exclude) this.state.excludedBackup = null; // the operator's version is back
-    if (missing && !this.excludedMissing) {
-      await this.notify(`⚠️ ${missing.name} not found at ${this.fileWhere(missing)}, the exclusions do not apply.`);
-    }
-    this.excludedMissing = Boolean(missing);
+    const excludeDue = !held && !sameJson(rotation?.liveExclude, exclude);
+    if (written.length || force || listDue || excludeDue) await this.reload();
+    if (rotation) rotation.live = target;
+    if (rotation && !held) rotation.liveExclude = exclude;
+    if (!exclude && !held) this.state.excludedBackup = null; // the operator's version is back
+    if (problem && problem !== this.excludedProblem) await this.notify(`⚠️ ${problem}.`);
+    if (files.some((f) => f.exclusions)) this.excludedProblem = problem; // else: not looked at
     if (rotation && list?.done) rotation.posted = null; // say again what comes next
     if (unbacked.length) throw new Error(`no backup, ${unbacked.join(' and ')} stays as it is`);
     if (active) list.applied = true;
     else this.state.list = null;
     this.recheck = false;
     await this.saveSafe();
+    if (held) throw new Error(`the state cannot be saved, so ${held} stays as it is`);
   }
 
   stopRetry() {
@@ -1215,13 +1264,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
       lines.push('**Rotation:** none right now, the default list applies.');
     }
     if (r?.exclude) {
-      const problem = this.excludedMissing
-        ? ' (does not apply, ExcludedFactions.cfg not found)'
-        : sameJson(r.liveExclude, r.exclude)
-        ? ''
-        : ' (not on the server yet)';
-      lines.push(`**Excluded:** ${r.exclude.join(', ')}${problem}`);
+      const missing = this.excludedProblem || sameJson(r.liveExclude, r.exclude) ? '' : ' (not on the server yet)';
+      lines.push(`**Excluded:** ${r.exclude.join(', ')}${missing}`);
     }
+    if (this.excludedProblem) lines.push(`⚠️ ${this.excludedProblem}.`);
     const next = this.rotation && activeEntry(this.rotation, Date.now())?.next;
     if (next) lines.push(`**Next change:** ${next.day} ${next.from} → ${next.rotation ?? 'default list'}`);
     if (this.rotationError) {

@@ -166,10 +166,10 @@ A JSON file says what is up for vote. A **schedule** picks a **rotation** by wee
 - **After a seed round** the vote is on `afterSeed`; the next one is on the step that was waiting. Without `afterSeed`
   the step is offered right away.
 - `/nextvote set` replaces the list for one vote, then the rotation goes on. Its `exclude` also applies to that vote.
-- **`exclude`** is written to `ExcludedFactions.cfg` in the folder of `layerVotingPath`, below your own entries, which
-  stay in force. When the rotation ends, your file comes back byte for byte. To change your own entries meanwhile,
-  upload the whole file **without** the plugin's first line; edits below that line are overwritten. If the server has no
-  such file, it is not created, and the channel is told that the exclusions do not apply.
+- **`exclude`** is written to `ExcludedFactions.cfg` in the folder of `layerVotingPath`, as a block between two
+  `// MapVoteNext` lines below your own entries. Yours stay in force, and you can change them at any time: everything
+  outside the block is kept, and the plugin takes it over at the next round. When the rotation ends, the block is
+  removed. If the server has no such file, it is not created, and the channel is told that the exclusions do not apply.
 - Squad checks `ExcludedFactions.cfg` for every kind of layer change: `AdminSetNextLayer` and AfterSeedLayer cannot use
   an excluded faction either.
 - **Editing the file:** changes apply within about a minute, the channel gets a confirmation. The step number stays,

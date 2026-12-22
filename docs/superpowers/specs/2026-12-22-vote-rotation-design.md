@@ -181,7 +181,7 @@ The round history for `noRepeat` is kept in the state row. Rounds that SquadJS m
 
 - The rotation leaves the low players and night files alone, so the seed pool keeps working. **[call]**
 - `ExcludedFactions.cfg` is looked for in the folder of `layerVotingPath`. The operator's lines stay, the plugin adds
-  its own. An active rotation's `exclude` stays in force during a manual list. **[call]**
+  its own as a block between two comment lines (no marker in the first line; edits outside the block are the operator's). An active rotation's `exclude` stays in force during a manual list. **[call]**
 - All existing guarantees apply to this file too: backup before the first write, marker line, read-back check,
   roll-back of all files if one fails, one reload for all, retry every 60 s, hand edits become the new backup. Two
   differences: an empty `ExcludedFactions.cfg` is a valid operator version, not a failed write; and if the file is
