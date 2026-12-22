@@ -1,6 +1,6 @@
 # Rotation editor in Discord – design
 
-Date: 2026-12-22 · Status: draft, waiting for the operator's approval
+Date: 2026-12-22 · Status: checked by a second reader, waiting for the operator's approval
 
 Markers: **[decided]** = the server operator said so. **[call]** = chosen by the author, open to correction.
 
@@ -55,21 +55,34 @@ instance without `rotationPath` may still be asked; it answers `No rotation here
 ## The draft
 
 - One draft per admin, in memory only, like the draft of `/nextvote set`. It expires 60 minutes after the last click
-  **[call]** and with a SquadJS restart. A new `/rotation edit` or `upload` replaces the admin's old draft.
-- It is independent of the draft of `/nextvote set`; both can be open.
-- It remembers the text of the file it started from. That text decides at *Save* whether someone else changed it.
-- **No file yet** (`rotationPath` set, nothing there): an empty draft with the time zone of the machine. *Save*
-  creates the file. **[call]**
-- **File on disk is rejected:** the editor starts from the last valid version and says so in the first line: `The file
-  on the disk has errors and is not in use. Saving replaces it.` Without a valid version it does not open: it lists the
-  errors and points to `download` and `upload`. **[call]**
-- **No layers loaded** (source unreachable): the editor does not open, same message as `/nextvote set`.
+  **[call]** and with a SquadJS restart. It is independent of the draft of `/nextvote set`; both can be open.
+- Discord drops private messages when the admin restarts Discord. So `/rotation edit` continues an open draft and says
+  so: `Your draft from 14:05. Cancel starts over from the file.` The older message then counts as expired. `/rotation
+  upload` refuses while there is a draft with unsaved changes and points to `/rotation edit`. **[call]**
+- A draft carries two references: the **text on the disk** when it was opened, which decides at *Save* whether someone
+  else changed the file, and the **version in force**, which the difference is shown against. Normally they are the same.
+- What it starts from:
+
+| State of the file | The editor |
+|---|---|
+| valid | opens on it |
+| rejected, or missing although a rotation is in force | opens on the last valid version and says in the first line: `The file on the disk has errors and is not in use. Saving replaces it.` or `The file is missing. Saving creates it again.` *Save* is then possible without changes. **[call]** |
+| missing, never had a valid version | opens empty, with the time zone of the machine. *Save* creates the file. **[call]** |
+| rejected, never had a valid version | does not open; lists the errors and points to `download` and `upload` |
+| cannot be checked, because a layer source was not loaded yet and the file has layers, maps or factions nobody knows | does not open: `A layer source is unreachable, the file cannot be checked. Try again in a few minutes.` A file that may be fine is never called broken. **[call]** |
+| no layers loaded at all | does not open, same message as `/nextvote set` |
+
+- If the file is valid but a source is missing, the editor opens and the overview says that the layers of that source
+  cannot be picked. Loaded sources stay in memory, so nothing gets lost during editing.
 - The editor can be used while a vote is running. A saved change then applies after the vote, as with a hand edit.
 
 ## Screens
 
 Every screen is the same private message, updated in place. Discord allows five rows per message and 25 options per
-menu; vanilla Squad needs at most 11 maps per size, 17 factions and 8 modes. `[ ]` is a button, `▾` a menu.
+menu. Vanilla Squad stays below that (11 maps per size, 17 factions, 8 modes); with the supermod source there are 30
+medium maps and 75 factions. Such menus get pages: a button `[More maps]` or `[More factions]` appears only when it is
+needed, and choices on other pages stay. That includes the layer screen shared with `/nextvote set`. **[call]** `[ ]` is
+a button, `▾` a menu.
 
 **Overview**
 
@@ -87,7 +100,7 @@ Rotations
 ```
 
 The draft is checked after every change. While there are errors they are listed here and *Save* is disabled. *Save* is
-also disabled without changes.
+also disabled without changes, unless the file on the disk is broken or missing.
 
 **Schedule:** the entries, `▾ Entry to change`, `[Add entry] [Back]`.
 
@@ -129,8 +142,7 @@ After seed: Gorodok_RAAS_v1, Fallujah_AAS_v1
   Changing the kind means: remove and add.
 - **Fixed layers:** the list, layer and exclusion screens of `/nextvote set`, with *Done* instead of *Set*. One to six
   layers.
-- **Maps and modes:** one menu with several choices per map size, one for the modes, `[Done] [Back]`. The names of
-  menus that list fewer maps than exist say so; maps in the file that are not listed are kept.
+- **Maps and modes:** one menu with several choices per map size, one for the modes, `[Done] [Back]`.
 
 **Exclusions:** the rules, `▾ Faction` (with *All factions*), `▾ Unit` (with *Whole faction*), `▾ Remove a rule`,
 `[Add] [Back]`.
@@ -147,27 +159,42 @@ Save these changes?
 - evening, step 2: Narva_RAAS_v1, Harju_RAAS_v1
 + evening, step 2: Narva_RAAS_v1, Harju_RAAS_v1, Mutaha_AAS_v1
 + schedule: sun 20:00 → day
-Up for vote now: evening, step 2/3 – its list changes.
+Next vote: evening, step 2/3 – its list changes.
 [Save now] [Back]
 ```
 
-- The last line says what happens to the vote that comes next: list unchanged, list changes, or the rotation starts at
-  step 1 because the running schedule entry changed. While a vote is running: `applies after the vote`. **[call]**
+- The last line says what the next vote will be after saving. It comes from a trial run on a copy of the state, by the
+  code that later does it for real, and is never cut off. **[call]**
+
+| Situation | Line |
+|---|---|
+| the step's list stays | `evening, step 2/3 – no change.` |
+| fixed list changed | `evening, step 2/3 – its list changes.` |
+| step with maps and modes changed | `evening, step 2/3 – a new list is drawn.` |
+| running schedule entry changed | `evening starts at step 1.` |
+| a seed round is running | the same for `after seed` |
+| a pause begins | `the default list, the rotation pauses.` |
+| an admin list is active | `the list of <name>, no change. Then: …` |
+| a vote is running | the line, plus `Applies after this vote.` |
+| exclusions in force change | a line of its own: `Exclusions change right away, also for an admin's list.` |
+
 - After an upload the same screen appears, with `[Save now] [Open in the editor] [Cancel]`.
 
 *Save now*, in this order:
 
 1. Check the draft once more against the current layers.
 2. Read the file. If its text is not the one the draft started from, write nothing:
-   `The file was changed since you opened it.` with the differences between the file and the draft and
+   `The file was changed since you opened it.` with the differences between the file and the draft (or its errors, if it
+   is broken now) and
    `[Save anyway] [Download my draft] [Back]`. *Save anyway* applies to exactly the version just shown; if the file
    changes once more, the question comes again. **[call]**
 3. Write the file and read it back. If that fails (no permission, disk full), the error is shown, the draft stays and
    can be downloaded.
-4. Put it into force right away instead of within a minute, by the same path as a hand edit.
-5. Post in the channel: `📝 <name> changed the rotation:` with the same difference, and the **previous** version of the
-   file attached, so any change can be undone with `/rotation upload`. **[call]** The usual messages (`Rotation file
-   loaded`, `Next vote`) follow.
+4. Post in the channel: `📝 <name> changed the rotation:` with the same difference, and the **previous** file attached,
+   so any change can be undone with `/rotation upload`. If that file was not valid, the version that was in force is
+   attached as well. **[call]**
+5. Put it into force right away instead of within a minute, by the same path as a hand edit. The usual messages
+   (`Rotation file loaded`, `Next vote`) follow.
 
 ## The written file
 
@@ -179,17 +206,16 @@ exactly as uploaded, unless it was opened in the editor. **[call]**
 
 - Upload accepts one file up to 32 KB **[call]**; the text also has to fit into the plugin's database row.
 - An invalid file is refused with the full list of errors; nothing is written and no draft is kept.
-- Download sends the file on the disk unchanged, as `rotation.json`.
+- Download sends the file on the disk unchanged, as `rotation.json`. If it is rejected, the errors and the version in
+  force come with it; if it is missing, only the version in force.
 
 ## Mistakes and failures
 
 - Expired or foreign editor message: `This editor expired, run /rotation edit again.`
 - Double clicks: a click while the previous one is being worked on is refused, as in `/nextvote set`.
-- Mod layer source down: layers of that mod cannot be checked, so a draft that uses them cannot be saved. The
-  overview says that a source is unreachable, not only that the layers are unknown.
 - SquadJS restarts: the draft is gone, the file is untouched.
-- Texts longer than Discord's 2000 characters are cut at a line with `… n more`; the channel post attaches the full
-  difference in that case.
+- Texts longer than Discord's 2000 characters are cut at a line with `… n more`. A difference that is cut is attached in
+  full, on the *Save* screen and in the channel.
 
 ## Approaches considered
 
@@ -206,4 +232,4 @@ exactly as uploaded, unless it was opened in the editor. **[call]**
 - Wording, button colours, order of rows.
 - Tests go into the existing `node --test` harness; existing tests keep passing. Without `rotationPath` nothing
   changes.
-- No new dependencies; only Discord features that discord.js 14.14 supports.
+- No new dependencies; no Discord feature beyond discord.js 14.17, which the README already requires.
