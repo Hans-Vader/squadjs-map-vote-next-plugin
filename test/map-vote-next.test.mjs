@@ -56,10 +56,11 @@ put(
   verbose() {}
 }`
 );
-fs.copyFileSync(path.join(ROOT, 'map-vote-next.js'), path.join(TMP, 'plugins/map-vote-next.js'));
+for (const f of ['map-vote-next.js', 'map-vote-next-rotation.mjs']) fs.copyFileSync(path.join(ROOT, f), path.join(TMP, 'plugins', f));
 const mod = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next.js')));
 const sftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/ssh2-sftp-client/index.js')));
 const ftpStub = await import(pathToFileURL(path.join(TMP, 'node_modules/basic-ftp/index.js')));
+const { parseRotation } = await import(pathToFileURL(path.join(TMP, 'plugins/map-vote-next-rotation.mjs')));
 const { default: MapVoteNext, MARKER, buildLayerIndex, validateEntries, renderList, isMarked, sameRound, noBackupReason, parseSizeKm, sizeBucket, mapsBySize, layersOfMap, newDraft, draftEntry, listView, layerView, excludeView, removeView, confirmRemoveView } = mod;
 
 const LAYERS = {
@@ -1180,4 +1181,78 @@ test('names in messages cannot ping @everyone', async (t) => {
   const s = interaction('status');
   await env.plugin.onInteraction(s);
   assert.deepEqual(s.log[0].payload.allowedMentions, { parse: [] });
+});
+
+// ---- rotation: file, schedule, draw ----
+
+const FACTIONS = [
+  { factionId: 'CAF', defaultUnit: 'CAF_LO_CombinedArms', types: ['Armored'], availableOnTeams: [1, 2] },
+  { factionId: 'RGF', defaultUnit: 'RGF_LO_CombinedArms', types: ['Armored', 'AirAssault'], availableOnTeams: [1, 2] }
+];
+const ROT = {
+  Maps: ['Mestia_AAS', 'Mestia_RAAS', 'Kokan_AAS', 'Kokan_RAAS', 'Harju_AAS', 'Harju_RAAS', 'Harju_Invasion', 'Harju_Seed', 'Narva_RAAS', 'Skorpo_RAAS', 'Kokan_Fireteam']
+    .map((n) => ({ rawName: `${n}_v1`, mapName: n.split('_')[0], gamemode: n.split('_')[1], layerVersion: 'v1', mapSize: '4.0x4.0 km', factions: FACTIONS }))
+};
+const RIDX = buildLayerIndex([ROT.Maps]);
+const rotationFile = (over = {}) => ({
+  timezone: 'UTC',
+  schedule: [{ from: '10:00', rotation: 'day' }, { from: '16:00', rotation: 'evening' }],
+  rotations: {
+    day: { steps: [{ layers: ['Narva_RAAS_v1'] }] },
+    evening: { steps: [{ layers: ['Kokan_AAS_v1', 'Mestia_AAS_v1'] }, { layers: ['Harju_RAAS_v1'] }] }
+  },
+  ...over
+});
+const parse = (o) => parseRotation(typeof o === 'string' ? o : JSON.stringify(o), { index: RIDX, validateEntries });
+
+test('parseRotation: valid file, canonical spelling, day ranges', () => {
+  const { config, errors } = parse(rotationFile({
+    schedule: [{ days: 'fri-mon', from: '09:05', rotation: 'x' }, { days: 'tue, thu', from: '09:05', rotation: null }],
+    rotations: { x: { noRepeat: { map: 4 }, afterSeed: { layers: ['narva_raas_v1'] }, steps: [{ maps: ['mestia'], modes: ['aas'] }, { layers: ['Harju_RAAS_v1|rgf+armored|+AirAssault'] }] } }
+  }));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(config.schedule[0], { days: [5, 6, 0, 1], from: '09:05', minutes: 545, rotation: 'x' });
+  assert.deepEqual(config.schedule[1].days, [2, 4]);
+  assert.deepEqual(config.rotations.get('x'), {
+    noRepeat: { map: 4, layer: 0 },
+    afterSeed: { layers: ['Narva_RAAS_v1'] },
+    steps: [{ maps: ['Mestia'], modes: ['AAS'] }, { layers: ['Harju_RAAS_v1|RGF+Armored|+AirAssault'] }]
+  });
+  assert.deepEqual(parse(rotationFile()).config.schedule[0].days, [0, 1, 2, 3, 4, 5, 6]); // no days = every day
+});
+
+test('parseRotation: BOM and CRLF are fine, an empty schedule means off', () => {
+  assert.deepEqual(parse('\uFEFF' + JSON.stringify(rotationFile(), null, 2).replaceAll('\n', '\r\n')).errors, []);
+  assert.deepEqual(parse(rotationFile({ schedule: [] })).errors, []);
+});
+
+test('parseRotation reports every problem and returns no config', () => {
+  const step = (s) => rotationFile({ rotations: { day: { steps: [s] }, evening: { steps: [{ layers: ['Narva_RAAS_v1'] }] } } });
+  const cases = [
+    ['{', /not valid JSON/],
+    ['[]', /must be an object/],
+    [rotationFile({ timezone: 'Foo/Bar' }), /timezone/],
+    [rotationFile({ timezone: undefined }), /timezone/],
+    [rotationFile({ scheduel: [] }), /unknown key "scheduel"/],
+    [rotationFile({ schedule: [{ from: '24:00', rotation: 'day' }] }), /schedule\[0\]\.from/],
+    [rotationFile({ schedule: [{ days: 'mon-foo', from: '10:00', rotation: 'day' }] }), /schedule\[0\]\.days/],
+    [rotationFile({ schedule: [{ from: '10:00' }] }), /schedule\[0\]\.rotation/], // missing is not null
+    [rotationFile({ schedule: [{ from: '10:00', rotation: 'constructor' }] }), /unknown rotation "constructor"/],
+    [rotationFile({ schedule: [{ from: '10:00', rotation: 'day' }, { days: 'tue', from: '10:00', rotation: 'evening' }] }), /schedule\[1\].*same day and time/],
+    [rotationFile({ rotations: { day: { steps: [] }, evening: { steps: [] } } }), /rotations\.day\.steps/],
+    [step({ layers: ['Nope_AAS_v1'] }), /rotations\.day\.steps\[0\].*Nope_AAS_v1: unknown layer/],
+    [step({ layers: [] }), /1 to 6/],
+    [step({ layers: ['Narva_RAAS_v1'], maps: ['Narva'], modes: ['RAAS'] }), /either "layers" or "maps" with "modes"/],
+    [step({ maps: ['Narva'] }), /either "layers" or "maps" with "modes"/],
+    [step({ maps: ['Nope'], modes: ['RAAS'] }), /unknown map "Nope"/],
+    [step({ maps: ['Narva'], modes: ['RASS'] }), /unknown mode "RASS"/],
+    [step({ maps: ['Skorpo'], modes: ['AAS'] }), /Skorpo has no layer in AAS/],
+    [rotationFile({ rotations: { day: { noRepeat: { map: -1 }, steps: [{ layers: ['Narva_RAAS_v1'] }] }, evening: { steps: [{ layers: ['Narva_RAAS_v1'] }] } } }), /noRepeat\.map/]
+  ];
+  for (const [file, want] of cases) {
+    const { config, errors } = parse(file);
+    assert.equal(config, null, String(want));
+    assert.match(errors.join('\n'), want);
+  }
+  assert.equal(parse(rotationFile({ timezone: 'Foo/Bar', scheduel: [] })).errors.length, 2); // all at once
 });

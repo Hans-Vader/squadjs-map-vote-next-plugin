@@ -87,6 +87,7 @@ export function buildLayerIndex(sources) {
         teams,
         units,
         mapName,
+        gamemode,
         label: gamemode ? `${gamemode} ${layer.layerVersion ?? ''}`.trim() : rawName,
         sizeKm: parseSizeKm(layer.mapSize),
         // as squad-layer-voter: no training, Jensen's Range (incl. the JesensRange typo) or tutorial layers; no Fireteam

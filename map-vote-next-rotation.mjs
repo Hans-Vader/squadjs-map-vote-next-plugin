@@ -1,0 +1,149 @@
+// Rotation file of MapVoteNext: parse, schedule, draw. No I/O.
+// Ends in .mjs on purpose: SquadJS imports every *.js in plugins/ as a plugin.
+
+const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const MAX_LAYERS = 6;
+export const HISTORY_MAX = 50; // rounds kept for noRepeat
+
+const isObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+const isStringList = (x) => Array.isArray(x) && x.length > 0 && x.every((s) => typeof s === 'string');
+const quoteList = (names) => names.map((n) => `"${n}"`).join(', ');
+
+// 'mon-fri, sun' → [1, 2, 3, 4, 5, 0]; undefined = every day; null = invalid.
+function parseDays(text) {
+  if (text === undefined) return DAYS.map((_, i) => i);
+  if (typeof text !== 'string') return null;
+  const days = new Set();
+  for (const part of text.toLowerCase().split(',')) {
+    const [first, last = first, extra] = part.split('-').map((d) => DAYS.indexOf(d.trim()));
+    if (first < 0 || last < 0 || extra !== undefined) return null;
+    for (let d = first; ; d = (d + 1) % 7) {
+      days.add(d);
+      if (d === last) break;
+    }
+  }
+  return [...days];
+}
+
+function isTimeZone(name) {
+  try {
+    return typeof name === 'string' && Boolean(new Intl.DateTimeFormat('en-GB', { timeZone: name }));
+  } catch {
+    return false;
+  }
+}
+
+// Returns { config, errors }; config is null as soon as there is one error.
+// Config = { timezone, schedule: [{ days, from, minutes, rotation }], rotations: Map<name, { noRepeat, afterSeed, steps }> }
+// Step   = { layers } | { maps, modes }, spelled as in the layer index
+export function parseRotation(text, { index, validateEntries }) {
+  const errors = [];
+  const fail = (path, message) => void errors.push(path ? `${path}: ${message}` : message);
+  const done = (config) => ({ config: errors.length ? null : config, errors });
+
+  let file;
+  try {
+    file = JSON.parse(text.replace(/^\uFEFF/, '')); // Windows editors like to add a BOM
+  } catch (err) {
+    fail('', `not valid JSON (${err.message})`);
+    return done();
+  }
+  if (!isObject(file)) {
+    fail('', 'the file must be an object');
+    return done();
+  }
+
+  const knownKeys = (path, object, keys) => {
+    for (const key of Object.keys(object)) if (!keys.includes(key)) fail(path, `unknown key "${key}"`);
+  };
+  const pickable = [...index.values()].filter((layer) => layer.pickable);
+  // Spelling of the index for each name (case-insensitive), without duplicates.
+  const canonical = (path, what, names, known) => {
+    const found = new Set();
+    for (const name of names) {
+      const hit = known.find((k) => k.toLowerCase() === name.trim().toLowerCase());
+      if (hit === undefined) fail(path, `unknown ${what} "${name}"`);
+      else found.add(hit);
+    }
+    return [...found];
+  };
+  const maps = [...new Set(pickable.map((layer) => layer.mapName))];
+  const modes = [...new Set(pickable.map((layer) => layer.gamemode).filter(Boolean))];
+
+  const parseStep = (path, step) => {
+    if (!isObject(step)) return fail(path, 'must be an object');
+    knownKeys(path, step, ['layers', 'maps', 'modes']);
+    const byLayers = 'layers' in step;
+    if (byLayers ? 'maps' in step || 'modes' in step : !('maps' in step && 'modes' in step)) {
+      return fail(path, 'needs either "layers" or "maps" with "modes"');
+    }
+    if (byLayers) {
+      if (!isStringList(step.layers) || step.layers.length > MAX_LAYERS) return fail(`${path}.layers`, `must be a list of 1 to ${MAX_LAYERS} layers`);
+      const { entries, errors: bad } = validateEntries(step.layers, index);
+      for (const message of bad) fail(`${path}.layers`, message);
+      return { layers: entries };
+    }
+    for (const key of ['maps', 'modes']) if (!isStringList(step[key])) return fail(`${path}.${key}`, 'must be a list of names');
+    const out = { maps: canonical(`${path}.maps`, 'map', step.maps, maps), modes: canonical(`${path}.modes`, 'mode', step.modes, modes) };
+    if (out.modes.length) {
+      for (const map of out.maps) {
+        if (!pickable.some((layer) => layer.mapName === map && out.modes.includes(layer.gamemode))) {
+          fail(`${path}.maps`, `${map} has no layer in ${out.modes.join(', ')}`);
+        }
+      }
+    }
+    return out;
+  };
+
+  const parseRules = (path, rotation) => {
+    if (!isObject(rotation)) return fail(path, 'must be an object');
+    knownKeys(path, rotation, ['noRepeat', 'afterSeed', 'steps']);
+    const noRepeat = { map: 0, layer: 0 };
+    if (rotation.noRepeat !== undefined) {
+      if (isObject(rotation.noRepeat)) {
+        knownKeys(`${path}.noRepeat`, rotation.noRepeat, Object.keys(noRepeat));
+        for (const key of Object.keys(noRepeat)) {
+          const rounds = rotation.noRepeat[key] ?? 0;
+          if (Number.isInteger(rounds) && rounds >= 0 && rounds <= HISTORY_MAX) noRepeat[key] = rounds;
+          else fail(`${path}.noRepeat.${key}`, `must be a whole number from 0 to ${HISTORY_MAX}`);
+        }
+      } else fail(`${path}.noRepeat`, 'must be an object');
+    }
+    const afterSeed = rotation.afterSeed === undefined ? null : parseStep(`${path}.afterSeed`, rotation.afterSeed);
+    if (!Array.isArray(rotation.steps) || !rotation.steps.length) return fail(`${path}.steps`, 'must be a list with at least one step');
+    return { noRepeat, afterSeed, steps: rotation.steps.map((step, i) => parseStep(`${path}.steps[${i}]`, step)) };
+  };
+
+  knownKeys('', file, ['timezone', 'schedule', 'rotations']);
+  if (!isTimeZone(file.timezone)) fail('timezone', 'must be a time zone name such as "Europe/Berlin"');
+  const rotations = new Map();
+  if (isObject(file.rotations)) {
+    for (const [name, rotation] of Object.entries(file.rotations)) rotations.set(name, parseRules(`rotations.${name}`, rotation));
+  } else fail('rotations', 'must be an object');
+
+  const schedule = [];
+  const starts = new Set();
+  if (!Array.isArray(file.schedule)) fail('schedule', 'must be a list');
+  for (const [i, entry] of (Array.isArray(file.schedule) ? file.schedule : []).entries()) {
+    const path = `schedule[${i}]`;
+    if (!isObject(entry)) {
+      fail(path, 'must be an object');
+      continue;
+    }
+    knownKeys(path, entry, ['days', 'from', 'rotation']);
+    const days = parseDays(entry.days);
+    if (!days) fail(`${path}.days`, 'must be days or ranges such as "mon-fri" or "sat,sun"');
+    const time = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(entry.from);
+    if (!time) fail(`${path}.from`, 'must be a time such as "16:00"');
+    if (entry.rotation === undefined || (entry.rotation !== null && typeof entry.rotation !== 'string')) {
+      fail(`${path}.rotation`, 'must be the name of a rotation or null');
+    } else if (entry.rotation !== null && !rotations.has(entry.rotation)) {
+      fail(`${path}.rotation`, `unknown rotation "${entry.rotation}" (known: ${quoteList([...rotations.keys()]) || 'none'})`);
+    }
+    if (!days || !time) continue;
+    if (days.some((d) => starts.has(`${d} ${entry.from}`))) fail(path, 'another entry has the same day and time');
+    for (const d of days) starts.add(`${d} ${entry.from}`);
+    schedule.push({ days, from: entry.from, minutes: Number(time[1]) * 60 + Number(time[2]), rotation: entry.rotation });
+  }
+  return done({ timezone: file.timezone, schedule, rotations });
+}
