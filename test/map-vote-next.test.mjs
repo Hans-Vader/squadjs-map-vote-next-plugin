@@ -11,6 +11,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'mvn-'));
 process.on('exit', () => fs.rmSync(TMP, { recursive: true, force: true }));
+// Node 18 can spin forever in its own teardown after all tests are done (FinalizationRegistry in FreeEnvironment);
+// leaving from the last exit handler skips that. setImmediate: node:test must register its own handler first.
+setImmediate(() => process.on('exit', (code) => process.exit(code)));
 const put = (rel, text) => {
   fs.mkdirSync(path.dirname(path.join(TMP, rel)), { recursive: true });
   fs.writeFileSync(path.join(TMP, rel), text);
@@ -1470,4 +1473,130 @@ test('rotation: without a backup nothing is written', async (t) => {
   t.after(() => env.plugin.unmount());
   assert.equal(env.file(), '');
   assert.deepEqual(env.rcon.calls, []);
+});
+
+// ---- rotation: round by round ----
+
+const EVE = '2026-12-22T17:00:00Z';
+const newGame = (env, layerClassname) => env.plugin.onNewGame({ layerClassname });
+const stepOf = (env) => env.row().rotation.step;
+
+test('rotation: a vote on the step moves on, after the last step it starts over', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const reloads = env.rcon.calls.length;
+  await env.plugin.onRoundEnded();
+  await env.plugin.onRoundEnded(); // events can arrive twice
+  await newGame(env, 'Mestia_AAS_v1');
+  await newGame(env, 'Mestia_AAS_v1');
+  assert.equal(env.file(), listFile('Harju_RAAS_v1'));
+  assert.equal(env.rcon.calls.length, reloads + 1); // one write, one reload
+  assert.match(env.channel.sent.at(-1), /Next vote \(evening, step 2\/2\)/);
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Harju_RAAS_v1');
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+});
+
+test('rotation: the step stays when nobody voted on it', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  const n = env.channel.sent.length;
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Skorpo_RAAS_v1'); // other layer: fixed by an admin or voted from the seed pool
+  await newGame(env, 'Kokan_AAS_v1'); // no round end: AdminChangeLayer or server restart
+  assert.equal(stepOf(env), 0);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.equal(env.channel.sent.length, n); // same list, no new message
+});
+
+test('rotation: a manual list takes one vote, then the waiting step comes back', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  await setVia(env, ['Kokan_AAS_v1']); // also part of the step: still not the step's vote
+  assert.equal(env.file(), listFile('Kokan_AAS_v1'));
+  await tick(env);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1'));
+  const reloads = env.rcon.calls.length;
+  await env.plugin.onRoundEnded();
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.equal(stepOf(env), 0);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
+  assert.equal(env.rcon.calls.length, reloads + 1);
+  assert.match(env.channel.sent.at(-1), /Next vote \(evening, step 1\/2\)/);
+});
+
+test('rotation: a list that missed the round end does not count', async (t) => {
+  clock(t, EVE);
+  const env = await rotEnv(EVE, { rconFails: 1 });
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  assert.equal(env.plugin.retryTimer, null); // no write into a running vote
+  await newGame(env, 'Kokan_AAS_v1');
+  assert.equal(stepOf(env), 0);
+});
+
+test('rotation: a draw that noRepeat now blocks is drawn again, others stay', async (t) => {
+  clock(t, EVE);
+  const rotations = { ...rotationFile().rotations, evening: { noRepeat: { map: 2 }, steps: [{ maps: ['Mestia', 'Kokan', 'Harju'], modes: ['AAS'] }] } };
+  const env = await rotEnv(EVE, { rotation: rotationFile({ rotations }) }); // Narva is running
+  t.after(() => env.plugin.unmount());
+  const all = listFile('Mestia_AAS_v1', 'Kokan_AAS_v1', 'Harju_AAS_v1');
+  assert.equal(env.file(), all);
+  await newGame(env, 'Skorpo_RAAS_v1');
+  assert.equal(env.file(), all);
+  await newGame(env, 'Harju_RAAS_v1');
+  assert.equal(env.file(), listFile('Mestia_AAS_v1', 'Kokan_AAS_v1'));
+  assert.match(env.channel.sent.at(-1), /Next vote \(evening, step 1\/1\)/);
+});
+
+test('rotation: SquadJS restarts', async (t) => {
+  const go = clock(t, EVE);
+  const env = await rotEnv(EVE);
+  const before = env.row();
+  await env.plugin.onRoundEnded();
+  const voting = env.row();
+  await env.plugin.unmount();
+  const restart = async (state, iso, currentMap, matchStart) => {
+    go(iso);
+    const e = await rotEnv(iso, { filePath: env.filePath, file: listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'), state, currentMap, matchStart: Date.parse(matchStart) });
+    t.after(() => e.plugin.unmount());
+    return e;
+  };
+  const kokan = 'Current level is Kokan, layer is Kokan_AAS_v1, factions CAF RGF';
+  const during = await restart(voting, '2026-12-22T17:01:00Z', undefined, '2026-12-22T16:40:00Z');
+  assert.equal(during.plugin.locked(), true);
+  assert.equal(stepOf(during), 0);
+  const after = await restart(voting, '2026-12-22T17:10:00Z', kokan, '2026-12-22T17:04:00Z');
+  assert.equal(stepOf(after), 1); // round end was seen
+  const missed = await restart(before, '2026-12-22T17:10:00Z', kokan, '2026-12-22T17:04:00Z');
+  assert.equal(stepOf(missed), 0); // round end was not seen: the step stays
+  assert.equal(missed.row().history[0].layer, 'Kokan_AAS_v1');
+});
+
+test('rotation: a missed NEW_GAME is caught up', async (t) => {
+  const go = clock(t, EVE);
+  const env = await rotEnv(EVE);
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  env.rcon.currentMap = 'Current level is Kokan, layer is Kokan_AAS_v1';
+  go('2026-12-22T17:11:00Z'); // the lock is over, SquadJS still reports the old match start
+  await tick(env);
+  assert.equal(stepOf(env), 0);
+  env.server.matchStartTime = new Date('2026-12-22T17:03:00Z');
+  await tick(env);
+  assert.equal(stepOf(env), 1);
+});
+
+test('rotation: a vote across a schedule change counts for the old rotation, the new one starts at step 1', async (t) => {
+  const go = clock(t, '2026-12-22T15:58:00Z');
+  const env = await rotEnv('2026-12-22T15:58:00Z');
+  t.after(() => env.plugin.unmount());
+  await env.plugin.onRoundEnded();
+  go('2026-12-22T16:01:00Z');
+  await newGame(env, 'Narva_RAAS_v1');
+  assert.equal(stepOf(env), 0);
+  assert.equal(env.file(), listFile('Kokan_AAS_v1', 'Mestia_AAS_v1'));
 });

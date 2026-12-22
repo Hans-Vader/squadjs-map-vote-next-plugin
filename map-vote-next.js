@@ -6,7 +6,7 @@ import Sequelize from 'sequelize';
 import { Events, MessageFlags } from 'discord.js';
 
 import DiscordBasePlugin from './discord-base-plugin.js';
-import { activeEntry, drawStep, parseRotation } from './map-vote-next-rotation.mjs';
+import { activeEntry, drawStep, hitsRepeat, HISTORY_MAX, parseRotation } from './map-vote-next-rotation.mjs';
 
 const { DataTypes } = Sequelize;
 
@@ -459,6 +459,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     this.rotationError = null;
     this.rotationNews = false; // a new version was accepted, the channel does not know yet
     this.rotationTimer = null;
+    this.roundKnown = false; // the running round is in state.history
     this.layers = new Map();
     this.sources = [...new Set([].concat(this.options.layerSources ?? []))];
     if (this.sources.length > MAX_SOURCES) {
@@ -1095,6 +1096,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     const due = active ? !list.applied : list?.done || !sameJson(rotation?.live, target);
     if (written.length || force || due) await this.reload();
     if (rotation) rotation.live = target;
+    if (rotation && list?.done) rotation.posted = null; // say again what comes next
     if (unbacked.length) throw new Error(`no backup, ${unbacked.join(' and ')} stays as it is`);
     if (active) list.applied = true;
     else this.state.list = null;
@@ -1149,9 +1151,10 @@ export default class MapVoteNext extends DiscordBasePlugin {
     try {
       // not awaited: a dead source must not hold up the queue, the next tick sees the result
       this.ensureLayers().catch((err) => this.verbose(1, `Loading layers failed: ${err.message}`));
-      if (await this.loadRotationFile()) {
-        this.planRotation();
-        if (this.rotationNews) {
+      const ready = await this.loadRotationFile();
+      if (await this.catchUpRound()) {
+        if (ready) this.planRotation();
+        if (ready && this.rotationNews) {
           this.rotationNews = false;
           await this.notify(`🔁 Rotation file loaded: ${this.rotationLabel() ?? 'no rotation right now, the default list applies'}.`);
         }
@@ -1167,7 +1170,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
   // Returns false if nothing can be said yet because layers are missing; the list on the server stays then.
   async loadRotationFile() {
     const file = this.options.rotationPath;
-    const r = (this.state.rotation ??= { raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, draw: null, live: null, posted: null });
+    const r = (this.state.rotation ??= { raw: null, entry: null, name: null, step: 0, steps: 0, stepKey: null, draw: null, live: null, posted: null, ended: null });
     const text = await fs.promises.readFile(file, 'utf8').catch((err) => err);
     const seen = String(text);
     if (this.rotationSeen?.text === seen && this.rotationSeen.layers === this.layers) return this.rotationSeen.ready;
@@ -1204,6 +1207,52 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return ready;
   }
 
+  // Raw layer ID of the running round, also for mod layers SquadJS does not know. null = no answer.
+  async currentLayerId() {
+    const response = await this.server.rcon.execute('ShowCurrentMap').catch(() => '');
+    return String(response ?? '').match(/^Current level is [^,]*, layer is ([^,]*)/)?.[1].trim() || null;
+  }
+
+  // After a SquadJS restart, or when NEW_GAME was missed: finds out which round is running.
+  // Returns false while the vote may still be running.
+  async catchUpRound() {
+    const { ended } = this.state.rotation;
+    if (this.roundKnown && !ended) return true;
+    const start = this.server.matchStartTime?.getTime();
+    if (ended && !(start > ended.at)) {
+      if (!this.roundKnown) this.armLock(ended.at); // SquadJS restarted during the vote
+      this.roundKnown = true;
+      return false;
+    }
+    const layer = await this.currentLayerId();
+    if (!layer) return !ended;
+    this.roundStarted(layer, Number.isFinite(start) ? start : null);
+    return true;
+  }
+
+  // Records the new round and moves on if the vote was on the rotation's list. When in doubt the step stays:
+  // voting on a step twice is better than skipping one. at: match start, null = unknown. Changes only the state.
+  roundStarted(layer, at) {
+    this.roundKnown = true;
+    const r = this.state.rotation;
+    const history = (this.state.history ??= []);
+    const { ended } = r;
+    r.ended = null;
+    const last = history[0];
+    const same = last?.layer === layer && (at === null || Math.abs(last.at - at) <= ROUND_TOLERANCE);
+    if (same && !ended) return; // the round we know already
+    history.unshift({ layer, map: this.layers.get(layer.toLowerCase())?.mapName ?? layer.split('_')[0], at: at ?? Date.now() });
+    history.length = Math.min(history.length, HISTORY_MAX);
+
+    if (ended?.kind && r.live?.entries.some((entry) => entry.split('|')[0].toLowerCase() === layer.toLowerCase())) {
+      Object.assign(r, { step: r.step + 1, draw: null, posted: null });
+      return;
+    }
+    const rotation = this.rotation?.rotations.get(r.name);
+    const blocked = (step, draw) => step?.maps && draw && hitsRepeat(draw, history[0], { index: this.layers, noRepeat: rotation.noRepeat });
+    if (blocked(rotation?.steps[r.step], r.draw)) r.draw = null; // drawn anew, the repeat block wins
+  }
+
   // Works out the step and its list. Changes only the state.
   planRotation() {
     const r = this.state.rotation;
@@ -1238,6 +1287,31 @@ export default class MapVoteNext extends DiscordBasePlugin {
     if (r.posted === posted) return;
     r.posted = posted;
     if (target) await this.notify([`🗳️ Next vote (${this.rotationLabel()}):`, ...numbered(target.entries)].join('\n'));
+  }
+
+  // Remembers whose list the vote is on; roundStarted() decides with it.
+  async rotationRoundEnded() {
+    const r = this.options.rotationPath ? this.state.rotation : null;
+    if (!r) return;
+    const admin = this.adminListActive();
+    r.ended ??= { kind: admin ? null : r.live?.kind ?? null, at: Date.now() };
+    if (!admin && !sameJson(r.live, this.target())) {
+      this.stopRetry(); // too late for this vote; the next round tries again
+      this.failing = false;
+    }
+    await this.saveSafe();
+  }
+
+  async rotationNewGame(data) {
+    if (!this.options.rotationPath || !this.state.rotation) return;
+    try {
+      const layer = data?.layerClassname ?? (await this.currentLayerId());
+      if (!layer) return; // rotationTick() catches up
+      this.roundStarted(layer, Date.now());
+      if (this.rotationSeen?.ready) this.planRotation();
+    } catch (err) {
+      this.verbose(1, `Rotation failed: ${err.message}`);
+    }
   }
 
   // rotationPath was cleared: give the operator's files back.
@@ -1283,6 +1357,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
     return this.enqueue(async () => {
       try {
         this.armLock(Date.now());
+        await this.rotationRoundEnded();
         const list = this.state.list;
         if (!list || list.done || list.roundEndedAt) return;
         if (!sameRound(list, this.server.matchStartTime)) return await this.discard('it is from an earlier round');
@@ -1298,11 +1373,12 @@ export default class MapVoteNext extends DiscordBasePlugin {
     });
   }
 
-  onNewGame() {
+  onNewGame(data) {
     return this.enqueue(async () => {
       this.lockedUntil = 0;
       clearTimeout(this.lockTimer);
       this.lockTimer = null;
+      await this.rotationNewGame(data); // before finishRound(), so the end of an admin list writes the rotation's list right away
       try {
         await this.finishRound();
       } catch (err) {
@@ -1312,6 +1388,7 @@ export default class MapVoteNext extends DiscordBasePlugin {
           await this.runSync();
         }
       }
+      await this.rotationTick();
     });
   }
 
